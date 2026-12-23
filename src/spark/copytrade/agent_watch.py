@@ -263,11 +263,14 @@ class AgentWatch:
             return None
         return addr.lower() if isinstance(addr, str) and addr else None
 
-    def _notify(self, level: str, text: str, dedup_key: str) -> None:
+    def _notify(self, level: str, text: str, dedup_key: str) -> bool:
+        """送通知。回傳 False＝沒送成功（notifier 回 False 或拋例外），呼叫端據此決定要不要
+        記為已發（T4-fix1）；其餘回傳值（含 None）視為已送。"""
         try:
-            getattr(self._notifier, level)("agent", text, dedup_key=dedup_key)
+            return getattr(self._notifier, level)("agent", text, dedup_key=dedup_key) is not False
         except Exception as e:  # noqa: BLE001 —— 通知失敗不得炸引擎
             logger.error("agent_watch 通知失敗（%s）: %s", dedup_key, type(e).__name__)
+            return False
 
     def _persist(self) -> None:
         cur = self._state.to_json()
@@ -362,15 +365,17 @@ class AgentWatch:
         t = due_alert(valid_until_ms=vu, now_ms=now_ms, sent=st.sent)
         if t is None:
             return
-        st.sent = st.sent | frozenset(x for x in ALERT_THRESHOLDS_DAYS if x >= t)
         left = days_left(vu, now_ms)
         left_txt = f"剩餘約 {left} 天" if left >= 1 else "剩餘不到 1 天"
-        self._notify(
+        delivered = self._notify(
             "warn",
             f"代理授權即將到期：錢包 {self._user}，到期時刻 {_iso_utc(vu)}（{left_txt}）。"
             f"到期前 {EXPIRY_FLATTEN_LEAD_S // 60} 分鐘會自動平倉並停止跟單。"
             "請錢包主人到儀表板『策略狀態』按重新授權。",
             f"agent_expiring_{t}")
+        # 發送失敗不記為已發：下一次查核會重送（T4-fix1）
+        if delivered:
+            st.sent = st.sent | frozenset(x for x in ALERT_THRESHOLDS_DAYS if x >= t)
 
     def _on_unauthorized(self, view: AgentView, now_s: float) -> None:
         st = self._state
@@ -378,9 +383,11 @@ class AgentWatch:
         # last > now_s：時鐘倒退（換機器／NTP 校正）時視為該重發，不讓告警因此長期靜默
         if last is not None and last <= now_s and now_s - last < UNAUTHORIZED_REALERT_S:
             return
-        st.unauthorized_alerted_at_s = now_s
-        self._notify(
+        delivered = self._notify(
             "critical",
             f"代理授權不在鏈上：錢包 {self._user}，使用中的代理 {view.address}。"
             "引擎無法下單，既有部位無人管理；請錢包主人到儀表板按重新授權。",
             "agent_unauthorized")
+        # 發送失敗不更新時鐘：下一次查核會重送（T4-fix1）
+        if delivered:
+            st.unauthorized_alerted_at_s = now_s

@@ -717,3 +717,71 @@ def test_unauthorized_realert_when_clock_went_backwards(env):
     env.clock.advance(-3600)          # 狀態檔的告警時刻在「未來」
     env.watch().tick()
     assert len(env.levels("critical")) == 2
+
+
+# ── T4-fix1：發送失敗不記為已發 ────────────────────────────────────────────
+
+class _FlakyNotifier(RecordingNotifier):
+    """前 N 次呼叫回 False（發送失敗），之後回 True；不論成敗都記錄呼叫。"""
+
+    def __init__(self, fail_first: int):
+        super().__init__()
+        self.fail_first = fail_first
+        self.calls = 0
+
+    def _ret(self) -> bool:
+        self.calls += 1
+        return self.calls > self.fail_first
+
+    def info(self, category, text, dedup_key=None):
+        super().info(category, text, dedup_key)
+        return self._ret()
+
+    def warn(self, category, text, dedup_key=None):
+        super().warn(category, text, dedup_key)
+        return self._ret()
+
+    def critical(self, category, text, dedup_key=None):
+        super().critical(category, text, dedup_key)
+        return self._ret()
+
+
+def test_threshold_alert_resent_after_notifier_returned_false(env):
+    env.agents = [ap(X, NOW_MS + int(13.9 * DAY_MS))]
+    n = _FlakyNotifier(fail_first=1)
+    w = env.watch(notifier=n)
+    w.tick()
+    assert [r[3] for r in n.records] == ["agent_expiring_14"]   # 第一次：回 False
+    env.clock.advance(CHECK_INTERVAL_S)
+    w.tick()
+    assert [r[3] for r in n.records] == ["agent_expiring_14"] * 2   # 重送一次，成功
+    env.clock.advance(CHECK_INTERVAL_S)
+    w.tick()
+    env.clock.advance(CHECK_INTERVAL_S)
+    w.tick()
+    assert len(n.records) == 2   # 成功後不再送
+
+
+def test_threshold_alert_resent_after_notifier_raised(env):
+    env.agents = [ap(X, NOW_MS + int(13.9 * DAY_MS))]
+    w = env.watch(notifier=_ExplodingNotifier())
+    w.tick()
+    ok = RecordingNotifier()
+    w2 = env.watch(notifier=ok)   # 新進程、同狀態檔：上次沒送成功，這次要補
+    env.clock.advance(CHECK_INTERVAL_S)
+    w2.tick()
+    assert [r[3] for r in ok.records] == ["agent_expiring_14"]
+
+
+def test_unauthorized_alert_resent_after_notifier_returned_false(env):
+    env.agents = []
+    n = _FlakyNotifier(fail_first=1)
+    w = env.watch(notifier=n)
+    w.tick()
+    assert [r[3] for r in n.records] == ["agent_unauthorized"]   # 回 False
+    env.clock.advance(CHECK_INTERVAL_S)
+    w.tick()
+    assert [r[3] for r in n.records] == ["agent_unauthorized"] * 2   # 重送一次，成功
+    env.clock.advance(CHECK_INTERVAL_S)
+    w.tick()
+    assert len(n.records) == 2   # 成功後 600 秒內不再送
