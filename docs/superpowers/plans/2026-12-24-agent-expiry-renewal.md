@@ -265,7 +265,7 @@ class AgentWatch:
 
 **Files:** Modify `scripts/run_copytrade.py`（signer 建構在 :704-712、`cycle()` 在 :753-845）、`src/spark/copytrade/executor.py:186`、`src/spark/exchange/hyperliquid.py`、`src/spark/exchange/base.py`、`src/spark/exchange/fakes.py`、`src/spark/filet/engine_health.py`（`HEARTBEAT_FIELDS` :91、`build_heartbeat` :164）、`src/spark/publicapi/ops.py`（`_apply_heartbeat` :396）；Test 沿既有 `run_copytrade`／`engine_health`／`ops` 測試檔。
 
-1. `HyperliquidAdapter.rebind_agent_signer(self, signer) -> None`：`self._exchange.wallet = signer`；`self._exchange is None`（shadow／dry）時 `raise RuntimeError`。Protocol 與 fake 同步（fake 記錄被 rebind 的 signer 位址）。先 `rg -n "\.wallet\b" .venv/lib/python3.11/site-packages/hyperliquid/exchange.py | head` 確認 SDK 每次簽章都讀 `self.wallet`（不是建構時快取到別處）；若有第二個持有者，回報主線程，不要自行解法。
+1. `HyperliquidAdapter.rebind_agent_signer(self, signer) -> None`：~~`self._exchange.wallet = signer`~~（**plan 原文有誤，見 R5**：`self._exchange` 是 `ResilientExchange` 包裝物件，要設在內層 `_ex.wallet` 並讀回驗證）；`self._exchange is None`（shadow／dry）時 `raise RuntimeError`。Protocol 與 fake 同步（fake 記錄被 rebind 的 signer 位址）。先 `rg -n "\.wallet\b" .venv/lib/python3.11/site-packages/hyperliquid/exchange.py | head` 確認 SDK 每次簽章都讀 `self.wallet`（不是建構時快取到別處）；若有第二個持有者，回報主線程，不要自行解法。
 2. `ActionExecutor.rebind_signer(self, signer) -> None`：設 `self._signer`。
 3. `scripts/run_copytrade.py`：新增 `make_agent_watch(*, ks, account_id, user_addr, signer, adapter, ex, notifier, state_root) -> AgentWatch | None`。只在 `live` 且 keystore 是 `EnvFileKeyStore` 時建立（其餘回 `None`，行為與現在完全相同）。`rebind` 閉包依序呼叫 `adapter.rebind_agent_signer(s)`、`ex.rebind_signer(s)`。狀態檔 `state_root/"var"/"copytrade"/"agent_alerts.json"`。
 4. `cycle()`：在 `try:` 內第一行 `agent_view = agent_watch.tick(force=agent_force[0]) if agent_watch else None`，隨即把 `agent_force[0] = False`。`run_cycle` 回來後掃 `ex.records[start:]`，任一筆的 payload `error` 讓 `is_agent_rejection` 為 True → `agent_force[0] = True`（下一輪立即查）。**不改 `run_cycle` 的呼叫與否**（D6）。
@@ -448,7 +448,7 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 | 2 | 完成 | `3b9ac44` | 全套 3981 passed／ruff 乾淨／payload handler 已讀 |
 | 3 | 完成 | `34b51a3` | 全套 3981 passed／`promote_staged` 順序已讀（link→replace）／分派改查表 |
 | 4 | 完成（T4-fix1 併入 T5） | `a101dd7` | `tests/test_agent_watch.py` 68 passed／ruff 乾淨／主線程親做六個變異全數被抓到（decide 反向、due_alert 取最大、不 rebind、平倉視窗上界 ×10、unknown 當 unauthorized、已過期算在視窗內） |
-| 5 | 未開始 | | |
+| 5 | 完成（含 T4-fix1 `1868d68`） | `283cd0a` | 全套 4073 passed／ruff 乾淨／`loop.py`、`killswitch.py`、`orders.py`、`positions.py` 零改動／主線程親做三個變異全被抓到（對包裝物件 setattr、executor signer 不換、心跳覆寫用錯狀態） |
 | 5A | 未開始 | | |
 | 6 | 未開始 | | |
 | 7 | 未開始 | | |
@@ -463,3 +463,5 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 - **R3（T3 回報，主線程認可）**：`promote_staged` 轉正前先檢查預備檔權限（不安全 → `PermissionError`）；同一秒重試時 retired 檔已存在且與 `agent.key` 同 inode 視為已連好；`handle_promote` 在 `os.replace` 成功後讀新正式檔失敗會回 `internal`（實際已轉正）——Task 6 的解析順序步驟 2（比對 `keysvc.address`）負責接住這種情形，**Task 6 的測試要涵蓋它**（`promote` 回錯誤但 `keysvc.address` 已是新位址 → DB 仍被更新）。
 - **R4（T4 回報，主線程認可）**：`rebind` 拋例外 → 該輪 view 為 `unauthorized`、`valid_until_ms=None`（不拿新金鑰的到期日去觸發平倉）；`snapshot()["checked_at_s"]`＝最後一次成功讀到鏈上的時間；`AgentView.address` 一律小寫；時鐘倒退時重發未授權告警；`is_agent_rejection` 片語偏寬只會多查一次鏈上，接受。
 - **T4-fix1（主線程裁決，併入 Task 5 執行）**：門檻告警與未授權告警目前是「先記為已發、再呼叫 notifier」，發送失敗就永久漏掉。改成：`AgentWatch._notify` 回傳 notifier 的回傳值；`_on_authorized` 只有在回傳值**不是 `False`** 時才把門檻併入 `sent`；`_on_unauthorized` 只有在回傳值不是 `False` 時才更新 `unauthorized_alerted_at_s`。notifier 拋例外視同 `False`。新增測試：notifier 第一次回 `False`、600 秒後下一次查核回 `True` → 同一個門檻被重送一次且之後不再送；未授權告警同理。`Notifier` 介面回傳值語意見 `src/spark/copytrade/notifier.py:8-28`。
+- **R5（T5 回報，主線程認可；plan 原文錯誤）**：`HyperliquidAdapter._exchange` 是 `ResilientExchange`（`src/spark/resilience.py:104-109`，只有 `__getattr__`）。對它 `setattr` 只會在包裝物件上長出影子屬性、內層 SDK 的 `wallet` 沒換，而讀回來卻是新值。實作改為設在內層 `_ex.wallet`，設完驗證讀回的就是新 signer，否則 raise。
+- **R6（T5 回報，主線程認可）**：`ActionRecord` 只有 `place` 帶 `error` 欄位，所以 E6 加速重查只對掛單被拒有效；續簽情境由「預備檔 mtime 在 1800 秒內每輪都查」涵蓋，不改 `executor`。`rebind_agent_signer` 列為 `ExchangeAdapter` 抽象方法。notifier 回 `False`（含被 dedup 吞掉）時下一次查核重送，接受。
