@@ -449,7 +449,7 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 | 3 | 完成 | `34b51a3` | 全套 3981 passed／`promote_staged` 順序已讀（link→replace）／分派改查表 |
 | 4 | 完成（T4-fix1 併入 T5） | `a101dd7` | `tests/test_agent_watch.py` 68 passed／ruff 乾淨／主線程親做六個變異全數被抓到（decide 反向、due_alert 取最大、不 rebind、平倉視窗上界 ×10、unknown 當 unauthorized、已過期算在視窗內） |
 | 5 | 完成（含 T4-fix1 `1868d68`） | `283cd0a` | 全套 4073 passed／ruff 乾淨／`loop.py`、`killswitch.py`、`orders.py`、`positions.py` 零改動／主線程親做三個變異全被抓到（對包裝物件 setattr、executor signer 不換、心跳覆寫用錯狀態） |
-| 5A | 未開始 | | |
+| 5A | 完成（含主線程小修 R7） | `50f80d1`＋R7 修正 | 全套 4104 passed／ruff 乾淨／`killswitch.py` 對 main 只有新增 47 行、零刪除，`trip` 與既有 rearm 零改動／`loop.py`、`orders.py`、`positions.py` 零改動／主線程親做七個變異全被抓到（無遠期到期即解鎖、拿掉 is_tripped、收尾用錯 reason、忽略開關、unauthorized 也觸發、now 以秒傳入、rearm 不看 reason） |
 | 6 | 未開始 | | |
 | 7 | 未開始 | | |
 | 8 | 未開始 | | |
@@ -465,3 +465,5 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 - **T4-fix1（主線程裁決，併入 Task 5 執行）**：門檻告警與未授權告警目前是「先記為已發、再呼叫 notifier」，發送失敗就永久漏掉。改成：`AgentWatch._notify` 回傳 notifier 的回傳值；`_on_authorized` 只有在回傳值**不是 `False`** 時才把門檻併入 `sent`；`_on_unauthorized` 只有在回傳值不是 `False` 時才更新 `unauthorized_alerted_at_s`。notifier 拋例外視同 `False`。新增測試：notifier 第一次回 `False`、600 秒後下一次查核回 `True` → 同一個門檻被重送一次且之後不再送；未授權告警同理。`Notifier` 介面回傳值語意見 `src/spark/copytrade/notifier.py:8-28`。
 - **R5（T5 回報，主線程認可；plan 原文錯誤）**：`HyperliquidAdapter._exchange` 是 `ResilientExchange`（`src/spark/resilience.py:104-109`，只有 `__getattr__`）。對它 `setattr` 只會在包裝物件上長出影子屬性、內層 SDK 的 `wallet` 沒換，而讀回來卻是新值。實作改為設在內層 `_ex.wallet`，設完驗證讀回的就是新 signer，否則 raise。
 - **R6（T5 回報，主線程認可）**：`ActionRecord` 只有 `place` 帶 `error` 欄位，所以 E6 加速重查只對掛單被拒有效；續簽情境由「預備檔 mtime 在 1800 秒內每輪都查」涵蓋，不改 `executor`。`rebind_agent_signer` 列為 `ExchangeAdapter` 抽象方法。notifier 回 `False`（含被 dedup 吞掉）時下一次查核重送，接受。
+- **R7（T5A 驗收，主線程裁決並自行修正）**：`COPY_AGENT_EXPIRY_FLATTEN=false` **只關「觸發平倉」，不關「續簽後解鎖」**（推翻 Task 5A 第 3 點「整段略過」的原文）。理由：開關的用途是誤觸時止血；若連解鎖一起關，關掉開關後 `agent_expiry` 的鎖反而永遠解不開。`handle_agent_expiry` 多一個參數 `flatten_enabled`。
+- **R8（T5A 回報，主線程認可）**：解鎖判準用「`authorized` 且剩餘 > 900 秒」而非「不在視窗內」（已過期的到期時刻不在視窗內，卻不是續簽的證據）；觸發只接受 `authorized`／`unknown`；`rearm_after_agent_renewal` 與既有兩條 rearm 一樣不檢查 ARM 的 `phase`；引擎的牆鐘集中在 `scripts/run_copytrade._now_s()`。觸發前另發一則 critical 預告。
