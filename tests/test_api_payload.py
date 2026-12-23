@@ -44,7 +44,8 @@ def test_payload_agent_typed_data(tmp_path):
     assert td["domain"]["chainId"] == 42161      # 動態 chainId（research 風險 1）
     assert td["primaryType"] == "HyperliquidTransaction:ApproveAgent"
     assert td["message"]["agentAddress"] == agent
-    assert td["message"]["agentName"] == "filet"
+    # 新授權帶 180 天到期（plan 2026-12-24 T2）：名字逐字是「<名> valid_until <ms>」
+    assert td["message"]["agentName"].startswith("filet valid_until ")
     assert td["message"]["hyperliquidChain"] == "Testnet"
     assert td["message"]["signatureChainId"] == "0xa4b1"  # 動態取自前端錢包
 
@@ -106,3 +107,20 @@ def test_no_submit_endpoints_exist(tmp_path):
     for path in ("/api/onboard/submit/approve-agent",
                  "/api/onboard/submit/approve-builder-fee"):
         assert client.post(path, json={"r": "0x1", "s": "0x2", "v": 27}).status_code == 404
+
+
+def test_payload_agent_name_carries_180_day_expiry_with_fixed_clock(tmp_path):
+    """固定時鐘：agentName 逐字等於 "filet valid_until <now+180d-1h 的 ms>"，
+    回應另帶 ISO8601 UTC 的 valid_until。"""
+    now_s = 1_800_000_000.0
+    app, cfg, store, keysvc, hl = make_app(tmp_path, now_fn=lambda: now_s)
+    client = _client(app)
+    login(client)
+    client.post("/api/onboard/agent")
+    r = client.post("/api/onboard/payload/approve-agent", json={"chain_id": 42161})
+    assert r.status_code == 200
+    expected_ms = 1_800_000_000_000 + 180 * 86_400_000 - 3_600_000
+    assert expected_ms == 1_815_548_400_000
+    assert r.json()["typed_data"]["message"]["agentName"] == \
+        f"filet valid_until {expected_ms}"
+    assert r.json()["valid_until"] == "2027-07-14T07:00:00Z"

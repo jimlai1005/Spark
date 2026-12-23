@@ -87,3 +87,18 @@ def test_sign_recover_roundtrip_pins_sdk_types_builder_fee():
         dict(action), _sign(wallet, td), APPROVE_BUILDER_FEE_SIGN_TYPES,
         APPROVE_BUILDER_FEE_PRIMARY, False)
     assert rec.lower() == wallet.address.lower()
+
+
+def test_sign_recover_roundtrip_with_valid_until_suffix_name():
+    """agentName 帶「<名> valid_until <ms>」後綴（含空白）時簽章往返仍 recover 回簽章者
+    ——釘住 SDK sign types 對含空白字串無特例（plan 2026-12-24 T2）。"""
+    wallet = Account.create()
+    name = "filet valid_until 1813604030960"
+    td, action = build_approve_agent(agent_address=_AGENT, agent_name=name,
+                                     wallet_chain_id=0xA4B1, is_mainnet=False,
+                                     nonce_ms=1720000000000)
+    assert td["message"]["agentName"] == name
+    rec = recover_user_from_user_signed_action(
+        dict(action), _sign(wallet, td), APPROVE_AGENT_SIGN_TYPES,
+        APPROVE_AGENT_PRIMARY, False)
+    assert rec.lower() == wallet.address.lower()

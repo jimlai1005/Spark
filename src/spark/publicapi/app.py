@@ -51,6 +51,7 @@ from spark.publicapi.contact import (ContactValidationError, SmtpMailer,
                                      build_contact_email, clip, decoy_ticket, notify_text,
                                      PAGE_URL_MAX, USER_AGENT_MAX, validate_contact)
 from spark.filet.user_leaders import load_user_leaders, merge_leaders, record_user_leader
+from spark.agent_authz import agent_name_with_expiry, approval_valid_until_ms
 from spark.keysvc.client import KeysvcError
 from spark.publicapi.approvals import build_approve_agent, build_approve_builder_fee
 from spark.publicapi.billing import (PENDING_CHECKOUT_TTL_S, BillingError,
@@ -5151,11 +5152,17 @@ def create_app(cfg: ApiConfig, store: ApiStore, keysvc, hl, now_fn=time.time,
         if body.chain_id <= 0:
             raise HTTPException(status_code=400, detail="chain_id 不合法")
         # ⭐ agentAddress/agentName 出自伺服器（keysvc 地址＋設定常數），不收使用者輸入
+        # D1：效期＝簽 payload 當下＋180 天−1 小時；到期日以「<名> valid_until <ms>」編進名字
+        # （鏈上 name 只留 <名>，見 plan 2026-12-24 E2）。時鐘用注入的 now_fn。
+        valid_until_ms = approval_valid_until_ms(int(now_fn() * 1000))
         typed_data, _action = build_approve_agent(
-            agent_address=agent_address, agent_name=cfg.agent_name,
+            agent_address=agent_address,
+            agent_name=agent_name_with_expiry(cfg.agent_name, valid_until_ms),
             wallet_chain_id=body.chain_id, is_mainnet=cfg.is_mainnet)
         # action 不落地：前端持有 typed data 簽完直送 HL，提交結果由 status 鏈上查詢確認
-        return {"typed_data": typed_data}
+        return {"typed_data": typed_data,
+                "valid_until": datetime.fromtimestamp(
+                    valid_until_ms / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
 
     @app.post("/api/onboard/payload/approve-builder-fee")
     def payload_approve_builder_fee(body: ChainIdBody,
