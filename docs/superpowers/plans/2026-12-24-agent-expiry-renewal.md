@@ -450,7 +450,7 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 | 4 | 完成（T4-fix1 併入 T5） | `a101dd7` | `tests/test_agent_watch.py` 68 passed／ruff 乾淨／主線程親做六個變異全數被抓到（decide 反向、due_alert 取最大、不 rebind、平倉視窗上界 ×10、unknown 當 unauthorized、已過期算在視窗內） |
 | 5 | 完成（含 T4-fix1 `1868d68`） | `283cd0a` | 全套 4073 passed／ruff 乾淨／`loop.py`、`killswitch.py`、`orders.py`、`positions.py` 零改動／主線程親做三個變異全被抓到（對包裝物件 setattr、executor signer 不換、心跳覆寫用錯狀態） |
 | 5A | 完成（含主線程小修 R7） | `50f80d1`＋R7 修正 | 全套 4104 passed／ruff 乾淨／`killswitch.py` 對 main 只有新增 47 行、零刪除，`trip` 與既有 rearm 零改動／`loop.py`、`orders.py`、`positions.py` 零改動／主線程親做七個變異全被抓到（無遠期到期即解鎖、拿掉 is_tripped、收尾用錯 reason、忽略開關、unauthorized 也觸發、now 以秒傳入、rearm 不看 reason） |
-| 6 | 未開始 | | |
+| 6 | 完成 | `66ff38e` | 全套 4143 passed／ruff 乾淨／`_resolve_agent`、`_agent_authz`、兩個端點已讀／主線程親做四個變異全被抓到（未上鏈就轉正、讀取失敗被快取、續簽忽略鏈上名字、續簽 payload 用了現有位址） |
 | 7 | 未開始 | | |
 | 8 | 未開始 | | |
 | 9 | 未開始 | | |
@@ -467,3 +467,18 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 - **R6（T5 回報，主線程認可）**：`ActionRecord` 只有 `place` 帶 `error` 欄位，所以 E6 加速重查只對掛單被拒有效；續簽情境由「預備檔 mtime 在 1800 秒內每輪都查」涵蓋，不改 `executor`。`rebind_agent_signer` 列為 `ExchangeAdapter` 抽象方法。notifier 回 `False`（含被 dedup 吞掉）時下一次查核重送，接受。
 - **R7（T5A 驗收，主線程裁決並自行修正）**：`COPY_AGENT_EXPIRY_FLATTEN=false` **只關「觸發平倉」，不關「續簽後解鎖」**（推翻 Task 5A 第 3 點「整段略過」的原文）。理由：開關的用途是誤觸時止血；若連解鎖一起關，關掉開關後 `agent_expiry` 的鎖反而永遠解不開。`handle_agent_expiry` 多一個參數 `flatten_enabled`。
 - **R8（T5A 回報，主線程認可）**：解鎖判準用「`authorized` 且剩餘 > 900 秒」而非「不在視窗內」（已過期的到期時刻不在視窗內，卻不是續簽的證據）；觸發只接受 `authorized`／`unknown`；`rearm_after_agent_renewal` 與既有兩條 rearm 一樣不檢查 ARM 的 `phase`；引擎的牆鐘集中在 `scripts/run_copytrade._now_s()`。觸發前另發一則 critical 預告。
+- **R9（T6 回報，主線程認可）**：預備位址已在鏈上但 `keysvc.promote` 失敗且確實沒轉正 → 回 `authorized: true`（到期資訊取自預備位址的鏈上登記）、DB 不動、下一次請求再試轉正——以鏈上為準（D4），引擎本來就能用預備檔（D8）；判成「已到期」會誤導客戶。`promote` 回錯誤後立刻重讀 `keysvc.address`，已等於預備位址就更新 DB。confirm 在 DB 無 agent 時回 409 `no_agent`。`status.agent` 鍵永遠存在（inactive 時為 null）。
+
+### Task 7 用的 API 介面（T6 實作結果，主線程已讀過程式核對）
+
+- `POST /api/me/agent/renewal/payload`，body `{"chain_id": int}`，需 session。
+  - 200：`{"typed_data": <HlTypedData>, "agent_address": "0x…", "valid_until": "YYYY-MM-DDTHH:MM:SSZ"}`。
+  - 409 `{"detail": {"code": "no_agent", "message": …}}`；400（`chain_id <= 0`，`detail` 為字串）；502（`detail` 為字串：`"鏈上授權狀態暫時無法讀取"` 或 `"金鑰服務暫時不可用"`）；401 未登入。
+- `POST /api/me/agent/renewal/confirm`，無 body，需 session。
+  - 200：`{known, authorized, valid_until, days_left, renewable}`。**200 但 `known === false`（鏈上讀不到）不算續簽成功**，前端當成「確認中」處理。
+  - 409 `{"detail": {"code": "not_yet_onchain", …}}`（預備金鑰還沒在鏈上或轉正未完成 → 重試）；409 `no_agent`；502 `"金鑰服務暫時不可用"`。
+- `GET /api/me/dashboard` 的 `status.agent`：`null | {known: boolean, authorized: boolean|null, valid_until: string|null, days_left: number|null, renewable: boolean}`。
+  - `null`：尚未開通或沒有代理。
+  - 讀不到鏈上：`{known:false, authorized:null, valid_until:null, days_left:null, renewable:false}`。
+  - 已到期：`{known:true, authorized:false, valid_until:null, days_left:null, renewable:true}`。
+  - 只有 `authorized === false` 才顯示「已到期」。
