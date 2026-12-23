@@ -444,7 +444,7 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 
 | Task | 狀態 | commit | 主線程親跑的驗收 |
 |---|---|---|---|
-| 1 | 未開始 | | |
+| 1 | 完成 | `1ea7b27` | 全套 3945 passed／ruff 乾淨／`extraAgents` 兩處皆經 `parse_extra_agents`／介面與 plan 一致 |
 | 2 | 未開始 | | |
 | 3 | 未開始 | | |
 | 4 | 未開始 | | |
@@ -455,3 +455,8 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 | 8 | 未開始 | | |
 | 9 | 未開始 | | |
 | 10 | 未開始 | | |
+
+### 主線程裁決記錄
+
+- **R1（T1 回報，2026-12-24）**：`tests/publicapi_helpers.py` 的 `FakeHL.agents` 維持 dict 子類 `_AgentsByUser`（同時支援 `hl.agents[k] = [...]` 與 `hl.agents(user)`），**不改**既有四個測試。登記名與到期時刻用 `FakeHL.agent_names`／`FakeHL.agent_valid_until_ms`（鍵＝小寫位址）。Task 6 需要「`hl.agents` 拋例外」時，在 `FakeHL` 加一個屬性 `agents_error: Exception | None = None`，`agents(user)` 被呼叫時若不為 None 就拋它——只加這一個注入點。
+- **R2（T1 回報）**：`extraAgents` 回應不是 list 時，兩個讀取端現在都拋 `ValueError`（原本是 `TypeError`／`AttributeError`）。Task 5、6 處理讀取失敗時一律 `except Exception`（D5：任何讀取失敗都是 unknown），不得只接特定型別。
