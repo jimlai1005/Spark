@@ -1458,9 +1458,28 @@ main.home-page { max-width: 1160px; padding: 0 var(--gutter-page) 90px; }
 .dash-status-badge[data-state="paused"] { color: var(--warn); border-color: rgba(var(--warn-rgb), .28); background: rgba(var(--warn-rgb), .1); }
 .dash-status-badge[data-state="halted"] { color: var(--neg); border-color: rgba(var(--neg-rgb), .28); background: rgba(var(--neg-rgb), .1); }
 .dash-status-sub { font-size: var(--fs-small); color: var(--text-dim); }
+/* 授權已到期（plan 2026-12-24 D11）：沿用 .dash-status-badge 的預設中性色，不用紅。 */
+.dash-status-badge[data-state="auth-expired"] { color: var(--text-dim); border-color: var(--border); background: var(--inset); }
+.dash-status-dot[data-state="auth-expired"] { background: var(--text-dim); }
 .dash-status-actions { display: flex; gap: 9px; }
 .dash-btn-pause { border: 1px solid var(--border-strong); color: var(--text); background: transparent; font-size: var(--fs-small); font-weight: 500; border-radius: var(--radius-btn); padding: 10px 16px; cursor: pointer; white-space: nowrap; }
 .dash-btn-close { background: rgba(var(--neg-rgb), 0.12); border: 1px solid rgba(var(--neg-rgb), 0.4); color: var(--neg); font-size: var(--fs-small); font-weight: 700; border-radius: var(--radius-btn); padding: 10px 16px; cursor: pointer; white-space: nowrap; }
+/* 授權到期日列（plan 2026-12-24 T7）：只有數字顏色，不加外框／背景色塊。 */
+.dash-agent-row { margin: -6px 0 14px; font-size: var(--fs-small); }
+.dash-agent-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.dash-agent-label { color: var(--text-dim); }
+.dash-agent-value { color: var(--text); }
+.dash-agent-value[data-level="warn"] { color: var(--warn); }
+.dash-agent-value[data-level="danger"] { color: var(--neg); }
+.dash-agent-btn { padding: 5px 12px; font-size: var(--fs-small); }
+.dash-agent-note { margin: 6px 0 0; font-size: var(--fs-micro); color: var(--text-dim); }
+.dash-agent-retry { display: inline; padding: 0 4px; font-size: var(--fs-micro); text-decoration: underline; }
+/* 說明提示：absolute 定位、收起時 display:none，不撐開列高。 */
+.dash-hint { position: relative; display: inline-flex; align-items: center; }
+.dash-hint-btn { background: transparent; border: 0; padding: 0 2px; margin: 0; color: var(--text-dim); font-size: var(--fs-small); line-height: 1; cursor: help; }
+.dash-hint-btn:hover, .dash-hint-btn:focus-visible { color: var(--text); }
+.dash-hint-pop { position: absolute; top: calc(100% + 6px); left: 0; z-index: 20; width: max-content; max-width: min(280px, 80vw); padding: 9px 11px; border-radius: 8px; border: 1px solid var(--border); background: var(--card-hover); color: var(--text); font-size: var(--fs-micro); line-height: 1.6; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35); }
+.dash-hint-pop[hidden] { display: none; }
 .dash-divider { height: 1px; background: var(--border); margin: 18px 0; }
 .dash-guards-heading { font-size: var(--fs-small); color: var(--text-dim); margin-bottom: 14px; }
 .dash-guards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }

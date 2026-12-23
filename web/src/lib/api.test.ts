@@ -349,6 +349,9 @@ describe("⭐ 結構性紅線：EIP-712 授權簽名絕不進後端（紅線 3�
       // 真正帶簽名的 postCloseAll 在 EXCLUDED，專屬白名單測試見檔案末段。
       () => api.postPause("pause"),
       () => api.getCloseAllMessage(),
+      // 2026-12-24（Task 7）：代理授權續簽——取 payload／確認，皆不帶簽名。
+      () => api.postAgentRenewalPayload(42161),
+      () => api.postAgentRenewalConfirm(),
     ];
     for (const call of calls) {
       mockFetchJson(200, { pending: [], typed_data: {}, nonce: "n", message: "m" });
@@ -419,7 +422,10 @@ describe("⭐ 反射式結構掃描：api.ts 每個匯出函式都不外洩簽�
     // 2026-09-19（推薦碼 opt-in Task 5）：+3 匯出（getReferralStatus、
     //   getReferralMessage、submitReferralOptin），其中 submitReferralOptin 進
     //   EXCLUDED（帶簽名）⇒ 反射清單淨增 2（30 → 32）。
-    const HAND_WRITTEN_LIST_LENGTH = 32;
+    // 2026-12-24（plan 2026-12-24 Task 7）：+2 匯出（postAgentRenewalPayload、
+    //   postAgentRenewalConfirm，代理授權續簽；簽名只在前端送 HL，不進後端、不進
+    //   EXCLUDED）⇒ 反射清單淨增 2（32 → 34）。
+    const HAND_WRITTEN_LIST_LENGTH = 34;
     expect(reflected.length).toBe(HAND_WRITTEN_LIST_LENGTH);
   });
 

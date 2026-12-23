@@ -6,6 +6,7 @@ import { postPause } from "@/lib/api";
 import { NO_VALUE } from "@/lib/format";
 import { useCopy } from "@/lib/lang";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { AgentAuthRow } from "./AgentAuthRow";
 import { CloseAllModal } from "./CloseAllModal";
 
 /**
@@ -89,7 +90,11 @@ export function StatusCard({
   const [pauseConfirmOpen, setPauseConfirmOpen] = useState(false);
 
   const state = status?.state ?? "inactive";
-  const stateLabel = {
+  // plan 2026-12-24 D11：四態不加第五態；代理授權已不在鏈上且狀態為 following／halted 時，
+  // 標籤改顯示「授權已到期」（U5 上線後到期時 state 通常已是 halted）。樣式用中性色，不用紅。
+  const authExpired = status?.agent?.authorized === false
+    && (state === "following" || state === "halted");
+  const stateLabel = authExpired ? c.stateAuthExpired : {
     following: c.stateFollowing,
     paused: c.statePaused,
     halted: c.stateHalted,
@@ -132,13 +137,13 @@ export function StatusCard({
         <div>
           <div className="dash-card-label">{c.label}</div>
           <div className="dash-status-title">
-            <span className="dash-status-dot" data-state={state} aria-hidden="true" />
+            <span className="dash-status-dot" data-state={authExpired ? "auth-expired" : state} aria-hidden="true" />
             {/* ⭐ R2 P1：策略名 nowrap＋badge 獨立元素，不與標題同一文流——舊版把
                名稱與「跟單中」用 " · " 接成同一個文字節點，390px 寬時會斷在
                文字中間（讀起來像 bug）。現在兩者是獨立的 flex item，badge 整體
                換行也不會被切成兩半。 */}
             <span className="dash-status-name">{status?.strategy_name ?? c.strategyFallback}</span>
-            <span className="pill dash-status-badge" data-state={state}>{stateLabel}</span>
+            <span className="pill dash-status-badge" data-state={authExpired ? "auth-expired" : state}>{stateLabel}</span>
           </div>
           <div className="dash-status-sub">{subtitleParts.join(" · ")}</div>
         </div>
@@ -155,6 +160,9 @@ export function StatusCard({
           </div>
         )}
       </div>
+      {/* agent 缺席（null／undefined）時整列不掛——也讓沒有 wagmi／react-query provider 的
+          既有渲染路徑不受影響。 */}
+      {status?.agent != null && <AgentAuthRow agent={status.agent} loginAddress={me?.address ?? ""} />}
       {pauseConfirmOpen && (
         <ConfirmDialog
           title={state === "paused" ? c.resumeConfirm.title : c.pauseConfirm.title}

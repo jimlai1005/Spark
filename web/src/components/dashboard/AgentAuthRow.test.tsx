@@ -1,0 +1,321 @@
+/**
+ * AgentAuthRow — 代理授權到期日列、一鍵重新授權、到期說明提示（plan 2026-12-24 Task 7；
+ * 使用者裁決 U3／U5／U6）。簽署編排（runApprovalFlow）不 mock：用真的，才能驗呼叫順序與
+ * 失敗分類對成既有 `wizard.errors.*` 文案。
+ */
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiError, type DashboardAgentAuthz } from "@/lib/api";
+import type { HlTypedData } from "@/lib/hl";
+import { COPY_EN, COPY_ZH as COPY } from "@/lib/copy";
+
+const calls: string[] = [];
+const signRaw = vi.fn();
+const recoverSigner = vi.fn();
+const submitToHl = vi.fn();
+const postAgentRenewalPayload = vi.fn();
+const postAgentRenewalConfirm = vi.fn();
+let chainIdMock: number | undefined = 42161;
+
+vi.mock("@/lib/useSignTypedData", () => ({
+  useSignTypedData: () => ({
+    signRaw: (...a: unknown[]) => signRaw(...a),
+    chainId: chainIdMock,
+    ready: true,
+  }),
+}));
+vi.mock("@/lib/hl", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  recoverSigner: (...a: unknown[]) => recoverSigner(...a),
+  submitToHl: (...a: unknown[]) => submitToHl(...a),
+}));
+vi.mock("@/lib/api", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  postAgentRenewalPayload: (...a: unknown[]) => postAgentRenewalPayload(...a),
+  postAgentRenewalConfirm: (...a: unknown[]) => postAgentRenewalConfirm(...a),
+}));
+
+import { AgentAuthRow } from "./AgentAuthRow";
+
+const c = COPY.dashboard.status;
+const e = COPY.wizard.errors;
+const LOGIN = "0xabc0000000000000000000000000000000000001";
+const TD = { domain: {}, types: {}, primaryType: "HyperliquidTransaction:ApproveAgent", message: {} } as unknown as HlTypedData;
+
+function agent(over: Partial<DashboardAgentAuthz> = {}): DashboardAgentAuthz {
+  return {
+    known: true, authorized: true, valid_until: "2027-06-20T12:00:00Z", days_left: 180,
+    renewable: false, ...over,
+  };
+}
+const EXPIRED: DashboardAgentAuthz = {
+  known: true, authorized: false, valid_until: null, days_left: null, renewable: true,
+};
+const notYet = () => new ApiError("client", "not yet", 409, "not yet", undefined, "not_yet_onchain");
+
+let qc: QueryClient;
+function renderRow(a: DashboardAgentAuthz | null | undefined, opts: { retryDelayMs?: number } = {}) {
+  return render(
+    <QueryClientProvider client={qc}>
+      <AgentAuthRow agent={a} loginAddress={LOGIN} retryDelayMs={opts.retryDelayMs ?? 1} />
+    </QueryClientProvider>,
+  );
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  calls.length = 0;
+  chainIdMock = 42161;
+  qc = new QueryClient();
+  vi.spyOn(qc, "invalidateQueries").mockImplementation(async () => { calls.push("invalidate"); });
+  postAgentRenewalPayload.mockImplementation(async () => {
+    calls.push("payload");
+    return { typed_data: TD, agent_address: "0x" + "2".repeat(40), valid_until: "2027-06-20T12:00:00Z" };
+  });
+  signRaw.mockImplementation(async () => { calls.push("sign"); return "0xsig"; });
+  recoverSigner.mockImplementation(async () => LOGIN);
+  submitToHl.mockImplementation(async () => { calls.push("submit"); return { ok: true }; });
+  postAgentRenewalConfirm.mockImplementation(async () => {
+    calls.push("confirm");
+    return agent({ days_left: 179 });
+  });
+});
+
+describe("AgentAuthRow — 顯示", () => {
+  it("agent 為 null／undefined → 不渲染", () => {
+    const { container, rerender } = renderRow(null);
+    expect(container).toBeEmptyDOMElement();
+    rerender(
+      <QueryClientProvider client={qc}>
+        <AgentAuthRow agent={undefined} loginAddress={LOGIN} />
+      </QueryClientProvider>,
+    );
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it("authorized → 「授權到期日 YYYY-MM-DD（剩 N 天）」", () => {
+    renderRow(agent());
+    expect(screen.getByText(c.authExpiryLabel)).toBeInTheDocument();
+    expect(screen.getByText(`2027-06-20${c.authDaysLeftPrefix}180${c.authDaysLeftSuffix}`)).toBeInTheDocument();
+  });
+
+  it.each([
+    [180, "ok"], [15, "ok"], [14, "warn"], [4, "warn"], [3, "danger"], [0, "danger"],
+  ])("days_left=%i → data-level=%s", (days, level) => {
+    const { container } = renderRow(agent({ days_left: days }));
+    expect(container.querySelector("[data-level]")).toHaveAttribute("data-level", level);
+  });
+
+  it("已到期（authorized=false）→ 顯示「已到期」、data-level=danger", () => {
+    renderRow(EXPIRED);
+    const v = screen.getByText(c.authExpired);
+    expect(v).toHaveAttribute("data-level", "danger");
+  });
+
+  it("known=false → 「—」、沒有 data-level、沒有按鈕（只有說明圖示）、不顯示已到期", () => {
+    const { container } = renderRow({
+      known: false, authorized: null, valid_until: null, days_left: null, renewable: false,
+    });
+    expect(screen.getByText(c.authUnknown)).toBeInTheDocument();
+    expect(screen.queryByText(c.authExpired)).toBeNull();
+    expect(container.querySelector("[data-level]")).toBeNull();
+    expect(screen.queryByRole("button", { name: c.renewBtn })).toBeNull();
+    // 說明圖示照樣顯示
+    expect(screen.getByRole("button", { name: c.authExpiryHintLabel })).toBeInTheDocument();
+  });
+
+  it("renewable=false → DOM 內沒有重新授權按鈕（不是 disabled，是不存在）", () => {
+    const { container } = renderRow(agent({ renewable: false }));
+    expect(screen.queryByText(c.renewBtn)).toBeNull();
+    expect(container.querySelectorAll("button")).toHaveLength(1); // 只剩說明圖示
+  });
+
+  it("renewable=true → 有按鈕；authorized 時次要樣式、已到期時主要樣式", () => {
+    const { unmount } = renderRow(agent({ days_left: 20, renewable: true }));
+    const b1 = screen.getByRole("button", { name: c.renewBtn });
+    expect(b1.className).toContain("btn-secondary");
+    expect(b1.className).not.toContain("btn-primary");
+    unmount();
+    renderRow(EXPIRED);
+    const b2 = screen.getByRole("button", { name: c.renewBtn });
+    expect(b2.className).toContain("btn-primary");
+  });
+
+  it("chainId 缺失 → 按鈕 disabled", () => {
+    chainIdMock = undefined;
+    renderRow(EXPIRED);
+    expect(screen.getByRole("button", { name: c.renewBtn })).toBeDisabled();
+  });
+
+  it("新增文案不含急迫用語（ZH／EN）", () => {
+    const keys = [
+      "authExpiryLabel", "authExpired", "renewBtn", "renewBusy", "renewConfirming",
+      "renewDone", "stateAuthExpired", "authExpiryHintLabel", "authExpiryHint",
+    ] as const;
+    for (const k of keys) {
+      expect(c[k]).not.toMatch(/請儘速|嚴重|立即|警告/);
+      expect(COPY_EN.dashboard.status[k]).not.toMatch(/urgent|severe|immediately|warning|asap/i);
+    }
+  });
+});
+
+describe("AgentAuthRow — 說明提示（U6）", () => {
+  const hintBtn = () => screen.getByRole("button", { name: c.authExpiryHintLabel });
+
+  it("預設不顯示說明（hidden，不佔版面）；aria-describedby 指向說明元素", () => {
+    renderRow(agent());
+    const tip = screen.getByRole("tooltip", { hidden: true });
+    expect(tip).toHaveTextContent(c.authExpiryHint);
+    expect(tip).not.toBeVisible();
+    expect(hintBtn()).toHaveAttribute("aria-describedby", tip.id);
+  });
+
+  it("hover 顯示、移出收起", async () => {
+    renderRow(agent());
+    await userEvent.hover(hintBtn());
+    expect(screen.getByText(c.authExpiryHint)).toBeVisible();
+    await userEvent.unhover(hintBtn());
+    expect(screen.getByRole("tooltip", { hidden: true })).not.toBeVisible();
+  });
+
+  it("鍵盤 focus 顯示、blur 收起", async () => {
+    renderRow(agent());
+    await userEvent.tab();
+    expect(hintBtn()).toHaveFocus();
+    expect(screen.getByText(c.authExpiryHint)).toBeVisible();
+    await userEvent.tab();
+    expect(screen.getByRole("tooltip", { hidden: true })).not.toBeVisible();
+  });
+
+  it("點擊（觸控）顯示、再點一次收起", () => {
+    renderRow(agent());
+    fireEvent.click(hintBtn());
+    expect(screen.getByText(c.authExpiryHint)).toBeVisible();
+    fireEvent.click(hintBtn());
+    expect(screen.getByRole("tooltip", { hidden: true })).not.toBeVisible();
+  });
+
+  it("Esc 收起（即使仍在 focus 中）", async () => {
+    renderRow(agent());
+    await userEvent.tab();
+    expect(screen.getByText(c.authExpiryHint)).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    expect(screen.getByRole("tooltip", { hidden: true })).not.toBeVisible();
+  });
+
+  it("已到期時同樣有說明圖示", () => {
+    renderRow(EXPIRED);
+    expect(hintBtn()).toBeInTheDocument();
+  });
+});
+
+describe("AgentAuthRow — 一鍵重新授權", () => {
+  const click = () => userEvent.click(screen.getByRole("button", { name: c.renewBtn }));
+
+  it("成功路徑：payload → sign → submit → confirm → invalidate，顯示「已更新授權」", async () => {
+    renderRow(EXPIRED);
+    await click();
+    expect(await screen.findByText(c.renewDone)).toBeInTheDocument();
+    expect(calls).toEqual(["payload", "sign", "submit", "confirm", "invalidate"]);
+    expect(postAgentRenewalPayload).toHaveBeenCalledWith(42161);
+    expect(signRaw).toHaveBeenCalledWith(JSON.stringify(TD)); // typed data 原文
+    expect(qc.invalidateQueries).toHaveBeenCalledWith({ queryKey: ["me-dashboard"] });
+  });
+
+  it("confirm 409 兩次後成功 → 重試至成功、才 invalidate", async () => {
+    postAgentRenewalConfirm
+      .mockRejectedValueOnce(notYet())
+      .mockRejectedValueOnce(notYet())
+      .mockResolvedValueOnce(agent());
+    renderRow(EXPIRED);
+    await click();
+    expect(await screen.findByText(c.renewDone)).toBeInTheDocument();
+    expect(postAgentRenewalConfirm).toHaveBeenCalledTimes(3);
+    expect(calls.at(-1)).toBe("invalidate");
+  });
+
+  it("confirm 五次仍 409 → 中性「確認中」提示，不顯示成功", async () => {
+    postAgentRenewalConfirm.mockRejectedValue(notYet());
+    renderRow(EXPIRED);
+    await click();
+    expect(await screen.findByText(c.renewConfirming)).toBeInTheDocument();
+    expect(postAgentRenewalConfirm).toHaveBeenCalledTimes(5);
+    expect(screen.queryByText(c.renewDone)).toBeNull();
+  });
+
+  it("confirm 回 200 但 known=false → 不顯示續簽成功，顯示確認中提示", async () => {
+    postAgentRenewalConfirm.mockResolvedValue({
+      known: false, authorized: null, valid_until: null, days_left: null, renewable: false,
+    });
+    renderRow(EXPIRED);
+    await click();
+    expect(await screen.findByText(c.renewConfirming)).toBeInTheDocument();
+    expect(screen.queryByText(c.renewDone)).toBeNull();
+    expect(postAgentRenewalConfirm).toHaveBeenCalledTimes(1);
+  });
+
+  it("錢包拒簽 → 不呼叫 submit／confirm，顯示既有的拒簽文案", async () => {
+    signRaw.mockRejectedValue(new Error("user rejected"));
+    renderRow(EXPIRED);
+    await click();
+    expect(await screen.findByText(e.walletRejected)).toBeInTheDocument();
+    expect(submitToHl).not.toHaveBeenCalled();
+    expect(postAgentRenewalConfirm).not.toHaveBeenCalled();
+    expect(qc.invalidateQueries).not.toHaveBeenCalled();
+    // 按鈕仍在，可重試
+    expect(screen.getByRole("button", { name: c.renewBtn })).toBeEnabled();
+  });
+
+  it("簽名者與登入帳號不符 → 不送 HL、不 confirm，顯示帳號不符文案", async () => {
+    recoverSigner.mockResolvedValue("0x" + "9".repeat(40));
+    renderRow(EXPIRED);
+    await click();
+    expect(await screen.findByText(e.signerMismatch)).toBeInTheDocument();
+    expect(submitToHl).not.toHaveBeenCalled();
+    expect(postAgentRenewalConfirm).not.toHaveBeenCalled();
+  });
+
+  it("取 payload 失敗 → payloadFailed 文案", async () => {
+    postAgentRenewalPayload.mockRejectedValue(new ApiError("upstream", "x", 502, "x"));
+    renderRow(EXPIRED);
+    await click();
+    expect(await screen.findByText(e.payloadFailed)).toBeInTheDocument();
+    expect(signRaw).not.toHaveBeenCalled();
+  });
+
+  it("HL 拒絕（semantic）→ hlSemantic 文案、不 confirm", async () => {
+    submitToHl.mockResolvedValue({ ok: false, kind: "semantic", message: "no" });
+    renderRow(EXPIRED);
+    await click();
+    expect(await screen.findByText(e.hlSemantic)).toBeInTheDocument();
+    expect(postAgentRenewalConfirm).not.toHaveBeenCalled();
+  });
+
+  it("HL 暫時失敗（transient）→ 重試鈕重送同一簽名（不重取 payload），成功後 confirm", async () => {
+    submitToHl
+      .mockResolvedValueOnce({ ok: false, kind: "transient", message: "net" })
+      .mockResolvedValueOnce({ ok: true });
+    renderRow(EXPIRED);
+    await click();
+    expect(await screen.findByText(e.hlTransient)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: COPY.common.retry }));
+    expect(await screen.findByText(c.renewDone)).toBeInTheDocument();
+    expect(postAgentRenewalPayload).toHaveBeenCalledTimes(1);
+    expect(signRaw).toHaveBeenCalledTimes(1);
+    expect(submitToHl).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(postAgentRenewalConfirm).toHaveBeenCalledTimes(1));
+  });
+
+  it("簽署中按鈕 disabled 並顯示簽署中文案（防連點）", async () => {
+    let release: (v: string) => void = () => undefined;
+    signRaw.mockImplementation(() => new Promise<string>((r) => { release = r; }));
+    renderRow(EXPIRED);
+    await click();
+    const busy = await screen.findByRole("button", { name: c.renewBusy });
+    expect(busy).toBeDisabled();
+    release("0xsig");
+    expect(await screen.findByText(c.renewDone)).toBeInTheDocument();
+  });
+});

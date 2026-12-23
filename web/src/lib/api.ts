@@ -705,6 +705,19 @@ export function getApproveAgentPayload(chainId: number): Promise<TypedDataResp> 
   return post<TypedDataResp>("/api/onboard/payload/approve-agent", { chain_id: chainId });
 }
 
+// ---------- 代理授權續簽（plan 2026-12-24 Task 6／7）----------
+/** 換新金鑰續簽的待簽 payload：後端產生新位址的 ApproveAgent typed data（原文簽，不重組）。 */
+export function postAgentRenewalPayload(chainId: number): Promise<{
+  typed_data: HlTypedData; agent_address: string; valid_until: string;
+}> {
+  return post("/api/me/agent/renewal/payload", { chain_id: chainId });
+}
+
+/** 簽章送出後確認：409 `not_yet_onchain` 代表鏈上尚未看到新金鑰，呼叫端應重試。 */
+export function postAgentRenewalConfirm(): Promise<DashboardAgentAuthz> {
+  return post("/api/me/agent/renewal/confirm");
+}
+
 export function getApproveBuilderFeePayload(chainId: number): Promise<TypedDataResp> {
   return post<TypedDataResp>("/api/onboard/payload/approve-builder-fee", { chain_id: chainId });
 }
@@ -1440,6 +1453,17 @@ export interface DashboardGuards {
 export interface DashboardCloseRequest {
   state: "pending" | "expired" | "completed";
 }
+/**
+ * 代理授權（agent wallet）的鏈上到期資訊（plan 2026-12-24 Task 6）。`known:false`＝鏈上讀不到
+ * （不等於已到期，只顯示「—」）；只有 `authorized === false` 才是「已到期」。
+ */
+export interface DashboardAgentAuthz {
+  known: boolean;
+  authorized: boolean | null;
+  valid_until: string | null;
+  days_left: number | null;
+  renewable: boolean;
+}
 /** `state` 型別刻意為字面量聯集（後端四態封閉、非開放列舉，見 app.py::_dashboard_status）。 */
 export interface DashboardStatus {
   strategy_name: string | null;
@@ -1449,6 +1473,8 @@ export interface DashboardStatus {
   /** 選填（非 optional 會讓既有 mock fixture 缺這個鍵時編不過）——執行期永遠由
    * 後端帶上，缺席只在測試假資料裡發生，呼叫端一律用 `?? null` 兜底。 */
   close_request?: DashboardCloseRequest | null;
+  /** 選填理由同 `close_request`；後端 `status.agent` 鍵永遠存在（無代理時為 null）。 */
+  agent?: DashboardAgentAuthz | null;
   guards: DashboardGuards;
 }
 export interface DashboardEquity {

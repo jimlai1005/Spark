@@ -1143,6 +1143,20 @@ export const COPY_ZH = {
       resumeBtn: "恢復跟單",
       closeAllBtn: "平倉並撤銷授權",
       pauseErrorNote: "操作失敗，請稍後重試。",
+      /** plan 2026-12-24 T7：代理授權到期日列、一鍵重新授權、到期說明提示（U3／U5／U6）。 */
+      authExpiryLabel: "授權到期日",
+      authDaysLeftPrefix: "（剩 ",
+      authDaysLeftSuffix: " 天）",
+      authExpired: "已到期",
+      authUnknown: "—",
+      renewBtn: "重新授權",
+      renewBusy: "簽署中…",
+      renewConfirming: "已送出，鏈上確認中，稍後會自動更新",
+      renewDone: "已更新授權",
+      stateAuthExpired: "授權已到期",
+      authExpiryHintLabel: "授權到期說明",
+      authExpiryHint: "授權每次最長 180 天。到期前 15 分鐘，系統會自動平掉所有倉位並停止跟單，"
+        + "避免授權失效後部位無人管理；重新授權後會自動恢復跟單。",
       /**
        * ⭐ M3 round4 Task R4-4（使用者裁決 4）：暫停／恢復跟單前補一次輕量
        * 確認彈窗（`ConfirmDialog`，防誤觸）——平倉走既有的 `CloseAllModal`
@@ -2872,6 +2886,20 @@ export const COPY_EN: DeepString<typeof COPY_ZH> = {
       resumeBtn: "Resume following",
       closeAllBtn: "Close all & revoke authorization",
       pauseErrorNote: "Action failed, please try again later.",
+      authExpiryLabel: "Authorization expires",
+      authDaysLeftPrefix: " (",
+      authDaysLeftSuffix: " days left)",
+      authExpired: "Expired",
+      authUnknown: "—",
+      renewBtn: "Renew authorization",
+      renewBusy: "Signing…",
+      renewConfirming: "Submitted. Confirming on-chain; this will update automatically.",
+      renewDone: "Authorization renewed",
+      stateAuthExpired: "Authorization expired",
+      authExpiryHintLabel: "About authorization expiry",
+      authExpiryHint: "Authorization lasts up to 180 days. Fifteen minutes before it expires, all positions are "
+        + "closed and copying stops, so nothing is left unmanaged once the authorization lapses. "
+        + "Copying resumes automatically after you renew.",
       pauseConfirm: {
         title: "Confirm pause following",
         body: "While paused: the system stops opening new positions for you, but reducing/closing "

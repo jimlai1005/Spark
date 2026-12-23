@@ -1,6 +1,5 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useAccount, useConnectorClient } from "wagmi";
 import {
   ApiError, createAgent, getApproveAgentPayload, getApproveBuilderFeePayload,
   type OnboardStatus,
@@ -9,6 +8,7 @@ import { runApprovalFlow, type ApprovalResult } from "@/lib/approvalFlow";
 import { useCopy } from "@/lib/lang";
 import { shortAddr } from "@/lib/format";
 import { recoverSigner, submitToHl, type HlTypedData } from "@/lib/hl";
+import { useSignTypedData } from "@/lib/useSignTypedData";
 
 type CardPhase =
   | { t: "idle" }
@@ -33,8 +33,7 @@ interface StepSignProps {
 export function StepSign({ status, loginAddress, refetchStatus }: StepSignProps) {
   const COPY = useCopy();
   const c = COPY.wizard;
-  const { address, chainId } = useAccount();
-  const { data: client } = useConnectorClient();
+  const { signRaw, chainId } = useSignTypedData();
   const [agentError, setAgentError] = useState<AgentErrorState>(null);
   const ensuring = useRef(false);
 
@@ -67,15 +66,6 @@ export function StepSign({ status, loginAddress, refetchStatus }: StepSignProps)
     void attemptCreateAgent();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [status.agent_generated]);
-
-  function signRaw(typedDataJson: string): Promise<string> {
-    if (!client || !address) return Promise.reject(new Error("wallet not ready"));
-    // 設計定案 1：raw eth_signTypedData_v4，typed data 原文——不經 viem 高階 API 重組。
-    return client.request({
-      method: "eth_signTypedData_v4",
-      params: [address, typedDataJson],
-    } as never) as Promise<string>;
-  }
 
   function makeCard(kind: "agent" | "fee") {
     const fetchPayload = async (): Promise<HlTypedData> => {
