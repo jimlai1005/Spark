@@ -206,3 +206,190 @@ def test_generate_internal_error_no_key_in_log(tmp_path, caplog):
     pk = ks.import_agent_key.call_args.args[1]  # 生成的私鑰 hex
     blob = " ".join(r.getMessage() for r in caplog.records) + caplog.text
     assert pk not in blob and pk.removeprefix("0x") not in blob
+
+
+# ── plan 2026-12-24 T3：stage／staged_address／promote ─────────────────────────
+
+import logging  # noqa: E402
+
+from eth_account import Account  # noqa: E402
+
+from spark.keysvc.protocol import (PromoteRequest, StageRequest,  # noqa: E402
+                                   StagedAddressRequest, Response, encode_request,
+                                   decode_response)
+from spark.keysvc.server import handle_promote, handle_stage, handle_staged_address  # noqa: E402
+
+
+def _secrets(tmp_path, acct="alice"):
+    """落檔的所有私鑰字串（含與不含 0x），供外洩斷言。"""
+    out = []
+    for f in (tmp_path / acct).glob("agent*key*"):
+        pk = f.read_text().strip()
+        out += [pk, pk.removeprefix("0x")]
+    return out
+
+
+def test_stage_creates_staged_key_returns_its_address(tmp_path):
+    ks = EnvFileKeyStore(tmp_path)
+    handle_generate(GenerateRequest("alice"), ks)
+    resp = handle_stage(StageRequest("alice"), ks)
+    assert resp.ok and resp.code is None
+    assert resp.agent_address == ks.get_staged_agent_signer("alice").address
+    assert resp.agent_address != ks.get_agent_signer("alice").address
+
+
+def test_stage_twice_same_address_and_newer_mtime_and_no_regeneration(tmp_path):
+    import os
+    ks = EnvFileKeyStore(tmp_path)
+    first = handle_stage(StageRequest("alice"), ks)
+    p = tmp_path / "alice" / "agent.next.key"
+    os.utime(p, (1_000_000, 1_000_000))
+    content_before = p.read_text()
+    second = handle_stage(StageRequest("alice"), ks)
+    assert first.ok and second.ok
+    assert second.agent_address == first.agent_address
+    assert p.stat().st_mtime > 1_000_000          # touch 過 → mtime 變新
+    assert p.read_text() == content_before         # 不得在已有預備檔時重生
+
+
+def test_staged_address_readonly_and_missing(tmp_path):
+    ks = EnvFileKeyStore(tmp_path)
+    miss = handle_staged_address(StagedAddressRequest("alice"), ks)
+    assert miss.ok is False and miss.code == "missing"
+    assert not (tmp_path / "alice").exists()      # 唯讀：不建任何東西
+    staged = handle_stage(StageRequest("alice"), ks)
+    got = handle_staged_address(StagedAddressRequest("alice"), ks)
+    assert got.ok and got.agent_address == staged.agent_address and got.code is None
+
+
+def test_promote_swaps_and_returns_new_official_address(tmp_path):
+    ks = EnvFileKeyStore(tmp_path)
+    old = handle_generate(GenerateRequest("alice"), ks).agent_address
+    staged = handle_stage(StageRequest("alice"), ks).agent_address
+    resp = handle_promote(PromoteRequest("alice"), ks, now_s=lambda: 1_800_000_000.0)
+    assert resp.ok and resp.agent_address == staged
+    assert ks.get_agent_signer("alice").address == staged
+    assert ks.get_staged_agent_signer("alice") is None
+    retired = tmp_path / "alice" / "agent.key.retired-1800000000"
+    assert Account.from_key(retired.read_text().strip()).address == old
+
+
+def test_promote_without_staged_is_missing_and_keeps_official(tmp_path):
+    ks = EnvFileKeyStore(tmp_path)
+    old = handle_generate(GenerateRequest("alice"), ks).agent_address
+    resp = handle_promote(PromoteRequest("alice"), ks)
+    assert resp.ok is False and resp.code == "missing"
+    assert ks.get_agent_signer("alice").address == old
+
+
+def test_new_ops_bad_account_id_invalid_and_no_fs_touch(tmp_path):
+    ks = EnvFileKeyStore(tmp_path)
+    for handler, req in ((handle_stage, StageRequest("../evil")),
+                         (handle_staged_address, StagedAddressRequest("../evil")),
+                         (handle_promote, PromoteRequest("../evil"))):
+        resp = handler(req, ks)
+        assert resp.ok is False and resp.code == "invalid"
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_new_ops_never_leak_private_key_in_response_or_log(tmp_path, caplog):
+    ks = EnvFileKeyStore(tmp_path)
+    handle_generate(GenerateRequest("alice"), ks)
+    with caplog.at_level(logging.DEBUG):
+        resps = [handle_stage(StageRequest("alice"), ks),
+                 handle_stage(StageRequest("alice"), ks),
+                 handle_staged_address(StagedAddressRequest("alice"), ks)]
+        secrets = _secrets(tmp_path)               # promote 前：正式＋預備兩把
+        resps.append(handle_promote(PromoteRequest("alice"), ks))
+        resps.append(handle_promote(PromoteRequest("alice"), ks))   # 已無預備 → missing
+    assert len(secrets) == 4
+    blob = " ".join(f"{r.ok}{r.agent_address}{r.error}{r.code}" for r in resps)
+    blob += " ".join(r.getMessage() for r in caplog.records) + caplog.text
+    for s in secrets:
+        assert s not in blob
+
+
+def test_new_ops_internal_error_no_key_in_log_or_response(tmp_path, caplog):
+    from unittest.mock import MagicMock
+    pk = "0x" + "ab" * 32
+    for handler, req, attr in (
+            (handle_stage, StageRequest("alice"), "get_staged_agent_signer"),
+            (handle_staged_address, StagedAddressRequest("alice"), "get_staged_agent_signer"),
+            (handle_promote, PromoteRequest("alice"), "promote_staged")):
+        ks = MagicMock()
+        getattr(ks, attr).side_effect = RuntimeError(f"boom {pk}")  # 模擬例外夾帶祕密
+        with caplog.at_level(logging.ERROR):
+            resp = handler(req, ks)
+        assert resp.ok is False and resp.code == "internal" and resp.error == "internal error"
+        assert pk not in f"{resp}"
+    # 例外本文可能含祕密：server 只允許 logger.exception 靜態訊息（traceback 內含 exc 文字
+    # 是既有 generate 慣例，不在本斷言範圍）；此處只釘回應不外洩。
+
+
+def test_stage_private_key_from_account_create_never_logged(tmp_path, caplog):
+    """stage 內生成的私鑰（Account.create）即使 stage_agent_key 失敗也不進 log／回應。"""
+    from unittest.mock import MagicMock
+    ks = MagicMock()
+    ks.get_staged_agent_signer.return_value = None
+    ks.stage_agent_key.side_effect = RuntimeError("boom")
+    with caplog.at_level(logging.ERROR):
+        resp = handle_stage(StageRequest("alice"), ks)
+    assert resp.ok is False and resp.code == "internal"
+    pk = ks.stage_agent_key.call_args.args[1]
+    blob = " ".join(r.getMessage() for r in caplog.records) + caplog.text + f"{resp}"
+    assert pk not in blob and pk.removeprefix("0x") not in blob
+
+
+def _serve_once(tmp_path, monkeypatch, requests):
+    """起 serve_forever，依序送 requests（bytes 行），回傳解碼後的 Response 清單。"""
+    import threading
+    import uuid
+    from pathlib import Path
+    monkeypatch.setattr(socket, "socket", _REAL_SOCKET_CTOR)
+    from spark.keysvc.server import serve_forever
+    sock_path = Path(f"/tmp/spark-keysvc-test-{uuid.uuid4().hex[:8]}.sock")
+    ks = EnvFileKeyStore(tmp_path / "keys")
+    stop = threading.Event()
+    t = threading.Thread(target=serve_forever,
+                         args=(str(sock_path), ks, lambda s: True, stop), daemon=True)
+    t.start()
+    out = []
+    try:
+        for line in requests:
+            c = _connect_when_ready(sock_path)
+            c.sendall(line)
+            out.append(decode_response(c.makefile("rb").readline()))
+            c.close()
+    finally:
+        stop.set()
+        t.join(timeout=2)
+        sock_path.unlink(missing_ok=True)
+    return ks, out
+
+
+def test_serve_dispatches_all_ops_through_socket(tmp_path, monkeypatch):
+    ks, (gen, st, sta, pro) = _serve_once(tmp_path, monkeypatch, [
+        encode_request(GenerateRequest("alice")),
+        encode_request(StageRequest("alice")),
+        encode_request(StagedAddressRequest("alice")),
+        encode_request(PromoteRequest("alice"))])
+    assert gen.ok and st.ok and sta.ok and pro.ok
+    assert sta.agent_address == st.agent_address == pro.agent_address
+    assert ks.get_agent_signer("alice").address == st.agent_address
+
+
+def test_serve_unknown_op_returns_error_and_does_not_fall_back_to_address(tmp_path, monkeypatch):
+    import json
+    ks, (_, bad) = _serve_once(tmp_path, monkeypatch, [
+        encode_request(GenerateRequest("alice")),
+        (json.dumps({"op": "frobnicate", "account_id": "alice"}) + "\n").encode()])
+    assert bad.ok is False and bad.agent_address is None     # 不是 address 的預設分支
+
+
+def test_dispatch_rejects_unregistered_request_type(tmp_path, monkeypatch):
+    """server 分派查表：型別不在表內回錯誤，不落到任何預設 handler。"""
+    from spark.keysvc import server
+    assert set(server._HANDLERS) == {GenerateRequest, AddressRequest, StageRequest,
+                                     StagedAddressRequest, PromoteRequest}
+    resp = server.dispatch(object(), EnvFileKeyStore(tmp_path))
+    assert isinstance(resp, Response) and resp.ok is False and resp.code == "invalid"

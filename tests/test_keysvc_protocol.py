@@ -60,3 +60,39 @@ def test_response_code_roundtrip():
 def test_response_code_absent_is_none():
     resp = decode_response(encode_response(Response(ok=True, agent_address="0x" + "a" * 40)))
     assert resp.code is None
+
+
+# ── plan 2026-12-24 T3：stage／staged_address／promote ─────────────────────────
+
+def test_new_ops_roundtrip_and_types_preserved():
+    from spark.keysvc.protocol import PromoteRequest, StageRequest, StagedAddressRequest
+    for cls, op in ((StageRequest, "stage"), (StagedAddressRequest, "staged_address"),
+                    (PromoteRequest, "promote")):
+        line = encode_request(cls(account_id="alice"))
+        import json
+        assert json.loads(line) == {"op": op, "account_id": "alice"}
+        req = decode_request(line)
+        assert type(req) is cls and req.account_id == "alice"
+
+
+def test_all_five_ops_decode_to_distinct_types():
+    import json
+    from spark.keysvc.protocol import PromoteRequest, StageRequest, StagedAddressRequest
+    expect = {"generate": GenerateRequest, "address": AddressRequest,
+              "stage": StageRequest, "staged_address": StagedAddressRequest,
+              "promote": PromoteRequest}
+    for op, cls in expect.items():
+        req = decode_request((json.dumps({"op": op, "account_id": "a"}) + "\n").encode())
+        assert type(req) is cls
+
+
+def test_decode_unknown_op_raises_valueerror():
+    import json
+    for op in ("PROMOTE", "stage ", "delete", "", None):
+        with pytest.raises(ValueError):
+            decode_request((json.dumps({"op": op, "account_id": "a"}) + "\n").encode())
+
+
+def test_encode_unknown_request_type_raises_valueerror():
+    with pytest.raises(ValueError):
+        encode_request(object())  # type: ignore[arg-type]

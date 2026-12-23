@@ -1,8 +1,10 @@
 """src/spark/keysvc/client.py
-public API 用來呼叫 key-service 的 client：generate（寫）與 address（唯讀）。"""
+public API 用來呼叫 key-service 的 client：generate／stage／promote（寫）與
+address／staged_address（唯讀）。"""
 import socket
 
-from spark.keysvc.protocol import (AddressRequest, GenerateRequest,
+from spark.keysvc.protocol import (AddressRequest, GenerateRequest, PromoteRequest,
+                                   StageRequest, StagedAddressRequest,
                                    decode_response, encode_request)
 
 _TIMEOUT_S = 10.0  # 對齊 spark.publicapi.hl 的 IO 邊界慣例
@@ -53,3 +55,20 @@ class KeysvcClient:
     def address(self, account_id: str) -> str:
         """唯讀：查既有 agent 地址（desync 自癒用）。無 key → KeysvcError(code="missing")。"""
         return self._call(AddressRequest(account_id))
+
+    def stage(self, account_id: str) -> str:
+        """備好預備金鑰、回其地址。冪等：已有預備檔不重生（只更新 mtime），回同一位址。"""
+        return self._call(StageRequest(account_id))
+
+    def staged_address(self, account_id: str) -> str | None:
+        """唯讀：預備金鑰地址；無預備檔（code="missing"）回 None，其餘錯誤照拋 KeysvcError。"""
+        try:
+            return self._call(StagedAddressRequest(account_id))
+        except KeysvcError as e:
+            if e.code == "missing":
+                return None
+            raise
+
+    def promote(self, account_id: str) -> str:
+        """轉正：預備→正式，回轉正後的正式位址。無預備檔 → KeysvcError(code="missing")。"""
+        return self._call(PromoteRequest(account_id))

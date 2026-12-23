@@ -195,3 +195,61 @@ def test_client_generate_exists_code(tmp_path, monkeypatch):
         stop.set()
         t.join(timeout=2)
         sock_path.unlink(missing_ok=True)
+
+
+# ── plan 2026-12-24 T3：stage／staged_address／promote ─────────────────────────
+
+def test_client_stage_staged_address_promote_roundtrip(tmp_path, monkeypatch):
+    monkeypatch.setattr(socket, "socket", _REAL_SOCKET_CTOR)
+    sock_path = Path(f"/tmp/spark-keysvc-cli-test-{uuid.uuid4().hex[:8]}.sock")
+    ks = EnvFileKeyStore(tmp_path / "keys")
+    t, stop = _start_server(sock_path, ks)
+    try:
+        client = KeysvcClient(str(sock_path))
+        old = client.generate("alice")
+        assert client.staged_address("alice") is None          # missing → None
+        staged = client.stage("alice")
+        assert staged != old
+        assert client.stage("alice") == staged                  # 冪等
+        assert client.staged_address("alice") == staged
+        assert client.address("alice") == old                   # 轉正前正式位址不變
+        assert client.promote("alice") == staged
+        assert client.address("alice") == staged
+        assert client.staged_address("alice") is None
+    finally:
+        stop.set()
+        t.join(timeout=2)
+        sock_path.unlink(missing_ok=True)
+
+
+def test_client_promote_without_staged_raises_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr(socket, "socket", _REAL_SOCKET_CTOR)
+    sock_path = Path(f"/tmp/spark-keysvc-cli-test-{uuid.uuid4().hex[:8]}.sock")
+    ks = EnvFileKeyStore(tmp_path / "keys")
+    t, stop = _start_server(sock_path, ks)
+    try:
+        client = KeysvcClient(str(sock_path))
+        client.generate("alice")
+        with pytest.raises(KeysvcError) as ei:
+            client.promote("alice")
+        assert ei.value.code == "missing"
+    finally:
+        stop.set()
+        t.join(timeout=2)
+        sock_path.unlink(missing_ok=True)
+
+
+def test_client_staged_address_other_errors_still_raise(tmp_path, monkeypatch):
+    """只有 missing 回 None；invalid（壞 account_id）等其餘錯誤照樣拋 KeysvcError。"""
+    monkeypatch.setattr(socket, "socket", _REAL_SOCKET_CTOR)
+    sock_path = Path(f"/tmp/spark-keysvc-cli-test-{uuid.uuid4().hex[:8]}.sock")
+    ks = EnvFileKeyStore(tmp_path / "keys")
+    t, stop = _start_server(sock_path, ks)
+    try:
+        with pytest.raises(KeysvcError) as ei:
+            KeysvcClient(str(sock_path)).staged_address("../evil")
+        assert ei.value.code == "invalid"
+    finally:
+        stop.set()
+        t.join(timeout=2)
+        sock_path.unlink(missing_ok=True)

@@ -1,9 +1,11 @@
 """src/spark/keysvc/server.py
 key-service 的核心處理。generate：生成 agent keypair、寫入 keystore、只回地址。
+stage／staged_address／promote：預備金鑰與轉正（plan 2026-12-24 T3），同樣只回地址。
 私鑰絕不進回應/log。serve_forever：unix socket accept 迴圈，連線先過 SO_PEERCRED 授權。"""
 import logging
 import os
 import socket
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -11,7 +13,8 @@ from eth_account import Account
 
 from spark.filet.followers import validate_account_id
 from spark.keystore.envfile import EnvFileKeyStore
-from spark.keysvc.protocol import (AddressRequest, GenerateRequest, Response,
+from spark.keysvc.protocol import (AddressRequest, GenerateRequest, PromoteRequest,
+                                   Response, StageRequest, StagedAddressRequest,
                                    decode_request, encode_response)
 
 logger = logging.getLogger(__name__)
@@ -52,6 +55,84 @@ def handle_address(req: AddressRequest, ks: EnvFileKeyStore) -> Response:
     return Response(ok=True, agent_address=signer.address)
 
 
+def handle_stage(req: StageRequest, ks: EnvFileKeyStore) -> Response:
+    """備好預備金鑰：無預備檔 → 生成並寫入（O_EXCL）；已有 → 只 touch（絕不重生）。
+    只回預備位址；私鑰只存在區域變數，不進回應/log/例外訊息。"""
+    try:
+        validate_account_id(req.account_id)
+        if ks.get_staged_agent_signer(req.account_id) is not None:
+            ks.touch_staged(req.account_id)  # 已有預備檔：只更新 mtime，絕不重生
+        if ks.get_staged_agent_signer(req.account_id) is None:
+            acct = Account.create()  # os.urandom 亂數；私鑰只存在此區域變數
+            try:
+                ks.stage_agent_key(req.account_id, acct.key.hex())
+            except FileExistsError:
+                # 併發：別人剛建好——放棄自己這把，改用既有的（不覆寫）
+                ks.touch_staged(req.account_id)
+        signer = ks.get_staged_agent_signer(req.account_id)
+        if signer is None:
+            raise RuntimeError("staged key vanished after stage")
+    except ValueError as e:  # validate_account_id 等——e 不含私鑰
+        return Response(ok=False, error=str(e), code="invalid")
+    except Exception:  # noqa: BLE001 — 不外洩細節（可能含路徑，不含私鑰）
+        logger.exception("keysvc stage 失敗 account=%s", req.account_id)
+        return Response(ok=False, error="internal error", code="internal")
+    return Response(ok=True, agent_address=signer.address)
+
+
+def handle_staged_address(req: StagedAddressRequest, ks: EnvFileKeyStore) -> Response:
+    """唯讀：回預備金鑰地址；無預備檔回 code="missing"。"""
+    try:
+        validate_account_id(req.account_id)
+        signer = ks.get_staged_agent_signer(req.account_id)
+    except ValueError as e:
+        return Response(ok=False, error=str(e), code="invalid")
+    except Exception:  # noqa: BLE001
+        logger.exception("keysvc staged_address 失敗 account=%s", req.account_id)
+        return Response(ok=False, error="internal error", code="internal")
+    if signer is None:
+        return Response(ok=False, error=f"account {req.account_id} 無預備 agent key",
+                        code="missing")
+    return Response(ok=True, agent_address=signer.address)
+
+
+def handle_promote(req: PromoteRequest, ks: EnvFileKeyStore,
+                   now_s: Callable[[], float] = time.time) -> Response:
+    """轉正：預備→正式（舊正式檔先硬連結成 agent.key.retired-<epoch>，全程 agent.key 存在）。
+    成功回轉正後的正式位址。"""
+    try:
+        validate_account_id(req.account_id)
+        ks.promote_staged(req.account_id, now_s())
+        signer = ks.get_agent_signer(req.account_id)
+    except ValueError as e:
+        return Response(ok=False, error=str(e), code="invalid")
+    except KeyError:
+        return Response(ok=False, error=f"account {req.account_id} 無預備 agent key",
+                        code="missing")
+    except Exception:  # noqa: BLE001
+        logger.exception("keysvc promote 失敗 account=%s", req.account_id)
+        return Response(ok=False, error="internal error", code="internal")
+    return Response(ok=True, agent_address=signer.address)
+
+
+# 分派表：請求型別 → handler。未登記的型別一律回錯誤，不設預設分支（過去「不是 generate
+# 就當 address」的 else 會把任何新 op 靜默當成唯讀查詢）。
+_HANDLERS: dict[type, Callable[..., Response]] = {
+    GenerateRequest: handle_generate,
+    AddressRequest: handle_address,
+    StageRequest: handle_stage,
+    StagedAddressRequest: handle_staged_address,
+    PromoteRequest: handle_promote,
+}
+
+
+def dispatch(req: object, ks: EnvFileKeyStore) -> Response:
+    handler = _HANDLERS.get(type(req))
+    if handler is None:
+        return Response(ok=False, error="unsupported request", code="invalid")
+    return handler(req, ks)
+
+
 def serve_forever(sock_path: str, ks: EnvFileKeyStore,
                   authorize_peer: Callable[[socket.socket], bool],
                   stop=None) -> None:
@@ -82,10 +163,7 @@ def serve_forever(sock_path: str, ks: EnvFileKeyStore,
                     line = conn.makefile("rb").readline()
                     try:
                         req = decode_request(line)
-                        if isinstance(req, GenerateRequest):
-                            resp = handle_generate(req, ks)
-                        else:
-                            resp = handle_address(req, ks)
+                        resp = dispatch(req, ks)
                     except ValueError as e:
                         resp = Response(ok=False, error=str(e))
                     except Exception:
