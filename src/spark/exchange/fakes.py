@@ -229,6 +229,10 @@ class FakeAdapter(ExchangeAdapter):
             raise self._referred_by_raises
         return self._referred_by
 
+    def rebind_agent_signer(self, signer) -> None:
+        # 記錄被換上的 signer 位址（只記位址，不留 signer 物件）。
+        self.calls["rebind_agent_signer"].append({"address": getattr(signer, "address", None)})
+
     def set_referrer(self, code: str) -> TxResult:
         self.calls["set_referrer"].append({"code": code})
         if self._set_referrer_raises is not None:

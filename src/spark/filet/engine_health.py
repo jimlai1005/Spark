@@ -89,7 +89,8 @@ HEARTBEAT_STALE_S = 600
 # 心跳頂層鍵集（多一個少一個都要有人主動改這行，並被測試逼著解釋為什麼）。
 # 沿 CAPITAL_SETTINGS_FIELDS 的既有慣例：釘住它的是測試，不是註解。
 HEARTBEAT_FIELDS = ("account_id", "written_at", "written_at_s", "killswitch_tripped",
-                    "coverage", "alerts", "leader", "capital", "risk", "last_cycle")
+                    "coverage", "alerts", "leader", "capital", "risk", "last_cycle",
+                    "agent")
 
 # ⭐⭐ 禁止出現在心跳裡的鍵名片段（大小寫不敏感）。命中即拒寫，見
 # `_reject_secret_material`。清單刻意含 `nonce`／`message`：它們本身不是密鑰，
@@ -171,7 +172,7 @@ def build_heartbeat(*, account_id: str, now_s: float, killswitch_tripped: bool |
                     risk_controls_enabled: bool | None, risk_source: str,
                     risk_changed_at: str | None, risk_prefs: dict | None,
                     risk_halt: dict | None, cycle_result: str,
-                    cycle_detail: str | None) -> dict:
+                    cycle_detail: str | None, agent: dict | None = None) -> dict:
     """組出一份心跳 payload（**唯一**的產生點，欄位順序＝HEARTBEAT_FIELDS）。
 
     時間同時落兩種形式，刻意的（工程原則 1）：
@@ -239,7 +240,22 @@ def build_heartbeat(*, account_id: str, now_s: float, killswitch_tripped: bool |
                  "source": risk_source, "changed_at": risk_changed_at,
                  "prefs": risk_prefs, "halt": risk_halt},
         "last_cycle": {"result": cycle_result, "detail": cycle_detail},
+        # 代理授權監看（plan 2026-12-24 T5）：`AgentWatch.snapshot()` 的投影。`known=False`
+        # ＝這顆引擎沒有監看（dry／shadow／非 EnvFileKeyStore）或從未成功讀到鏈上；
+        # 面板不得把「未知」畫成「已授權」。只放狀態、位址、到期時刻，不含任何金鑰材料。
+        "agent": _agent_block(agent),
     }
+
+
+def _agent_block(agent: dict | None) -> dict:
+    """心跳 `agent` 區塊的唯一形狀：{known, status, address, valid_until_ms, checked_at_s}。
+    輸入 None（無監看）→ known=False、其餘 None。只挑這五個鍵，輸入多帶的欄位一律丟棄。"""
+    if not agent or agent.get("known") is not True:
+        return {"known": False, "status": None, "address": None,
+                "valid_until_ms": None, "checked_at_s": None}
+    return {"known": True, "status": agent.get("status"), "address": agent.get("address"),
+            "valid_until_ms": agent.get("valid_until_ms"),
+            "checked_at_s": agent.get("checked_at_s")}
 
 
 def write_heartbeat(path: str | Path, payload: dict) -> None:

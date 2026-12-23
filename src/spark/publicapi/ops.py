@@ -436,6 +436,14 @@ def _apply_heartbeat(row: dict, hb) -> dict:
     # 風控總開關同 `capital`：狀態根沒有可讀投影，心跳是唯一來源。
     row["risk"] = data.get("risk")
     row["last_cycle"] = data.get("last_cycle")
+    # 代理授權（T5）：舊引擎的心跳沒有 `agent` 鍵 → 兩格維持 None（未知），不炸也不猜。
+    agent = data.get("agent")
+    if isinstance(agent, dict) and agent.get("known") is True:
+        st = agent.get("status")
+        row["agent_status"] = st if isinstance(st, str) else None
+        vu = agent.get("valid_until_ms")
+        row["agent_valid_until_ms"] = (vu if isinstance(vu, int)
+                                       and not isinstance(vu, bool) else None)
 
     # ⭐ 告警數：**只補未知的格子**（直讀已經給出數字時不覆蓋——它較新鮮）。
     # 這一格非補不可：狀態根 absent／unreadable 時 `alerts` 恆為 None，而
@@ -499,7 +507,9 @@ def follower_health(ref, state_root, *, now_fn, coverage_fn, killswitch_fn,
                  # 「值為 null」對前端是兩種形狀，而這一列每一欄都該恆定存在。
                  "leader_address": None, "leader_source": None,
                  "leader_kind": None,
-                 "capital": None, "last_cycle": None}
+                 "capital": None, "last_cycle": None,
+                 # 代理授權監看（plan 2026-12-24 T5）：同上，恆定存在、未知＝None。
+                 "agent_status": None, "agent_valid_until_ms": None}
 
     # ⭐⭐ 先探測可讀性（見 state_root_status）：狀態根讀不到時，底下每一個
     # `Path.exists()` 都會安靜地回 False——kill switch 會被回報成「沒有觸發」。

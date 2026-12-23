@@ -192,6 +192,10 @@ class ActionExecutor:
         # 槓桿是交易所端 per-coin 持久狀態，重設同值零效果、徒耗限流額度。
         self._lev_set: dict[str, tuple[int, bool]] = {}
 
+    def rebind_signer(self, signer: Signer) -> None:
+        """進程內換簽章者（plan 2026-12-24 T5）。與 `adapter.rebind_agent_signer` 成對呼叫。"""
+        self._signer = signer
+
     def _record(self, kind: str, coin: str, payload: dict) -> None:
         self.records.append(
             ActionRecord(ts=self._clock(), kind=kind, coin=coin, payload=payload))

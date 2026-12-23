@@ -321,6 +321,12 @@ class ExchangeAdapter(ABC):
     def update_leverage(self, agent_signer: Signer, coin: str, leverage: int,
                         is_cross: bool) -> bool: ...
     @abstractmethod
+    def rebind_agent_signer(self, signer: Signer) -> None:
+        """進程內換用另一把代理金鑰簽章（plan 2026-12-24 T5；續簽後不重啟引擎）。
+        shadow／dry（沒有 Exchange）→ RuntimeError。實際簽章者以綁定的 Exchange 錢包為準
+        （見 place_order 的 agent_signer 參數說明），所以換的是那個錢包。"""
+        ...
+    @abstractmethod
     def set_referrer(self, code: str) -> TxResult:
         """設定本帳戶的推薦碼（HL `setReferrer` L1 action）——agent wallet 可簽，
         非託管不變量不受影響：這不是 withdraw/transfer，只是設定一個帳戶屬性。

@@ -97,6 +97,7 @@ from pathlib import Path
 from typing import Callable
 
 from spark.config import Settings
+from spark.copytrade.agent_watch import AgentWatch, is_agent_rejection
 from spark.copytrade.config import CopySettings
 from spark.copytrade.equity import perp_equity_view, sample_coverage, update_lifetime_peak
 from spark.copytrade.executor import ActionExecutor, ActionRecord, VirtualBook
@@ -312,6 +313,51 @@ def make_referral_applier(*, account_id: str | None, settings: CopySettings,
         notifier=notifier)
 
 
+def make_agent_watch(*, ks, account_id: str | None, user_addr: str, signer, adapter, ex,
+                     notifier: Notifier, state_root: Path) -> AgentWatch | None:
+    """建立引擎的代理授權監看（plan 2026-12-24 Task 5）；不適用 → None（行為與以前逐位元組相同）。
+
+    只在 live（有 signer）且 keystore 是 `EnvFileKeyStore`（有預備金鑰與金鑰檔簽名可讀）時建立；
+    dry／shadow（signer 為 None、無 ks）、Mac Keychain 開發後端、無 account_id 一律回 None。
+
+    `rebind` 依序換 adapter 的 SDK 錢包（實際簽章者）與 executor 的 signer（傳給 adapter 的
+    參數，adapter 忽略它）。第一步 raise → 兩者都沒換，AgentWatch 視為未換並發 critical，
+    下一次查核會重試。
+    """
+    if ks is None or signer is None or account_id is None:
+        return None
+    from spark.keystore.envfile import EnvFileKeyStore
+    if not isinstance(ks, EnvFileKeyStore):
+        return None
+
+    def _rebind(new_signer) -> None:
+        adapter.rebind_agent_signer(new_signer)
+        ex.rebind_signer(new_signer)
+
+    return AgentWatch(
+        user_address=user_addr, in_use_address=signer.address,
+        query_agents=lambda: adapter.query_agents(user_addr),
+        load_active=lambda: ks.get_agent_signer(account_id),
+        load_staged=lambda: ks.get_staged_agent_signer(account_id),
+        key_signature=lambda: ks.key_files_signature(account_id),
+        staged_mtime_s=lambda: ks.staged_mtime_s(account_id),
+        rebind=_rebind, notifier=notifier,
+        state_path=state_root / "var" / "copytrade" / "agent_alerts.json")
+
+
+def agent_rejected_in(records) -> bool:
+    """這批 ActionRecord 裡有沒有「代理不存在／被取代」的拒單（E6 片語）。
+    只有 `place` 記錄帶 `error`；其餘 kind 無此鍵。絕不 raise（跑在 cycle() 內）。"""
+    for r in records:
+        try:
+            err = r.payload.get("error")
+        except Exception:  # noqa: BLE001
+            continue
+        if isinstance(err, str) and is_agent_rejection(err):
+            return True
+    return False
+
+
 def make_heartbeat_publisher(*, account_id: str | None, state_root: Path,
                              now_fn=time.time):
     """建立「每 cycle 發布一份健康摘要到交換目錄」的閉包；無 account_id → None。
@@ -334,7 +380,7 @@ def make_heartbeat_publisher(*, account_id: str | None, state_root: Path,
     path = heartbeat_path_for(require_exchange_dir(), account_id)
 
     def _publish(*, leader, settings, applied_capital, applied_risk, result: str,
-                 detail: str | None) -> bool:
+                 detail: str | None, agent: dict | None = None) -> bool:
         """⚠️ **絕不 raise**：心跳是可觀測性，不是安全關鍵路徑（工程原則 3 的邊界）。
 
         `settings` 為 None ⇒ 本輪根本沒解出設定（leader 撤銷／資金設定不可判定），
@@ -411,7 +457,7 @@ def make_heartbeat_publisher(*, account_id: str | None, state_root: Path,
                 # 不是重讀狀態檔——重讀會讓心跳宣稱一組本輪沒被用到的門檻。
                 risk_prefs=_risk_prefs_snapshot(settings),
                 risk_halt=risk_halt,
-                cycle_result=result, cycle_detail=detail)
+                cycle_result=result, cycle_detail=detail, agent=agent)
         except Exception:  # noqa: BLE001 — 見 docstring：組不出心跳也不得中斷跟單
             logger.exception("心跳組裝失敗（跟單不受影響）")
             return False
@@ -708,6 +754,7 @@ def main(argv: list[str] | None = None) -> None:
             network, info=info,
             exchange=Exchange(signer, settings.api_url, account_address=user_addr))
     else:
+        ks = None
         signer = None  # shadow/dry 零 Keychain
         adapter = HyperliquidAdapter(network, info=info, exchange=None)
 
@@ -749,6 +796,13 @@ def main(argv: list[str] | None = None) -> None:
     pause_reader = make_pause_reader(account_id=account_id, user_addr=user_addr)
     publish_hb = make_heartbeat_publisher(account_id=account_id,
                                           state_root=state_root)
+    # 代理授權監看（plan 2026-12-24 T5）：不適用（dry／shadow／非 EnvFileKeyStore）→ None，
+    # 此時 cycle() 對它的每一處引用都被 `if agent_watch` 跳過，行為與以前相同。
+    agent_watch = make_agent_watch(
+        ks=ks, account_id=account_id, user_addr=user_addr, signer=signer,
+        adapter=adapter, ex=ex, notifier=notifier, state_root=state_root)
+    # 上一輪有寫入被交易所以「代理不存在」類片語拒絕 → 下一輪強制查鏈上（D10）。
+    agent_force = [False]
 
     def cycle():
         # ⭐ 心跳的本輪快照。每個出口在 return 之前更新它，`finally` 統一發布一次
@@ -757,8 +811,13 @@ def main(argv: list[str] | None = None) -> None:
         # `settings` 與 `capital` **一起**在同一行設定：來源標記必須與本輪真正用來
         # 下單的那組值出自同一次求值（工程原則 1，見 CapitalSettingsApplier.last_applied）。
         hb = {"leader": None, "settings": None, "capital": None, "risk": None,
-              "result": "error", "detail": "本輪未完成（例外中斷）"}
+              "result": "error", "detail": "本輪未完成（例外中斷）", "agent": None}
         try:
+            # ⭐ 代理授權監看（D6）：只偵測、告警、換金鑰；**不影響 run_cycle 是否被呼叫**。
+            # tick 絕不 raise。
+            agent_view = agent_watch.tick(force=agent_force[0]) if agent_watch else None
+            agent_force[0] = False
+            hb["agent"] = agent_watch.snapshot() if agent_watch else None
             res = watch.refresh()
             if res is None:
                 # leader 已被撤銷、收尾已執行（或已大聲失敗）→ 本輪起零交易動作。
@@ -829,6 +888,8 @@ def main(argv: list[str] | None = None) -> None:
             report = run_cycle(adapter, ex, cs, notifier, state, state_root)
             if args.shadow:
                 _append_shadow(ex.records[start:], shadow_dir)
+            if agent_watch is not None and agent_rejected_in(ex.records[start:]):
+                agent_force[0] = True
             # 三種正常結局分開回報：`tripped`（kill switch 已跳，零動作）、`ok`
             # （本輪真的下了單）、`no_action`（跑完但無事可做——絕大多數 cycle）。
             # 合成一個「成功」會讓面板分不出「引擎在跟單」與「引擎已熔斷但還活著」。
@@ -837,12 +898,17 @@ def main(argv: list[str] | None = None) -> None:
             hb["result"] = ("tripped" if getattr(report, "tripped", False)
                             else "ok" if len(ex.records) > start else "no_action")
             hb["detail"] = getattr(report, "skip_detail", None)
+            if (agent_view is not None and agent_view.status == "unauthorized"
+                    and hb["result"] != "tripped"):
+                hb["result"] = "agent_unauthorized"
+                hb["detail"] = "代理授權不在鏈上（已到期或被取代），寫入會被交易所拒絕"
             return report
         finally:
             if publish_hb is not None:
                 publish_hb(leader=hb["leader"], settings=hb["settings"],
                            applied_capital=hb["capital"], applied_risk=hb["risk"],
-                           result=hb["result"], detail=hb["detail"])
+                           result=hb["result"], detail=hb["detail"],
+                           agent=hb["agent"])
 
     if args.once:
         print(cycle())

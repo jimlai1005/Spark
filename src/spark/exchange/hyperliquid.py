@@ -473,6 +473,23 @@ class HyperliquidAdapter(ExchangeAdapter):
         res, agent_key = self._exchange.approve_agent(agent_name)
         return TxResult(ok=res.get("status") == "ok", raw=res, agent_key=agent_key)
 
+    def rebind_agent_signer(self, signer: Signer) -> None:
+        """進程內換簽章者（plan 2026-12-24 T5）：SDK `Exchange` 每次簽章都讀 `self.wallet`
+        （.venv hyperliquid/exchange.py 各簽章呼叫皆傳 `self.wallet`），所以換它就換了簽章者。
+
+        ⚠️ `self._exchange` 是 `ResilientExchange` 包裝物件：對它 `setattr` 只會在**包裝物件**
+        上長出一個 `wallet` 屬性，內層 SDK Exchange 的 `wallet` 紋風不動、簽章者沒換——
+        而 `self._exchange.wallet` 讀回來卻是新值（看起來成功）。所以必須設在內層 `_ex`；
+        設完以「讀回的 wallet 就是內層那個物件」驗證，不是則 raise（fail loud）。
+        """
+        if self._exchange is None:
+            raise RuntimeError("rebind_agent_signer: 本 adapter 沒有 Exchange（shadow／dry）")
+        inner = self._exchange._ex if isinstance(self._exchange, ResilientExchange) \
+            else self._exchange
+        inner.wallet = signer
+        if inner.wallet is not signer or self._exchange.wallet is not signer:
+            raise RuntimeError("rebind_agent_signer: 換簽章者後讀回的 wallet 不是新 signer")
+
     def set_referrer(self, code: str) -> TxResult:
         # referral opt-in plan（2026-09-19）：走 sign_l1_action，agent wallet 可簽
         # （與下單同一種簽法）。經 ResilientExchange 顯式包裝方法（冪等直接重試——
