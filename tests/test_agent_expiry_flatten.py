@@ -415,7 +415,7 @@ def test_08_unlink_failure_keeps_lock_and_alerts(tmp_path, monkeypatch):
 
 # ── 9 ─────────────────────────────────────────────────────────────────
 
-def test_09_flag_off_disables_flatten_and_unlock(tmp_path, monkeypatch):
+def test_09_flag_off_disables_flatten_but_still_unlocks(tmp_path, monkeypatch):
     w = _World(tmp_path, monkeypatch)
     monkeypatch.setenv("COPY_AGENT_EXPIRY_FLATTEN", "false")
     w.list_agents(w.active, vu_ms=w.vu_ms(600))
@@ -424,11 +424,17 @@ def test_09_flag_off_disables_flatten_and_unlock(tmp_path, monkeypatch):
     _assert_no_actions(w)
     assert w.adapter.calls["get_positions"] == []
     assert rep.tripped is False and w.live_cycles == 1
-    # 關閉時解鎖也整段略過：agent_expiry 的鎖不會被刪（維持 fail-closed，需人工處理）
+    # R7：開關只關「觸發」，不關「解鎖」——誤觸後關掉開關，agent_expiry 的鎖仍會在授權
+    # 確認為遠期到期時自動解除（否則關開關反而讓鎖永遠解不開）。
     _write_arm(w.state_root, "agent_expiry")
     w.list_agents(w.active, vu_ms=w.vu_ms(180 * DAY_S))
     w.now += 10
-    assert w.run().tripped is True and w.arm_path.exists()
+    assert w.run().tripped is False and not w.arm_path.exists()
+    # 其他原因的鎖在開關關閉時同樣不受影響
+    _write_arm(w.state_root, "drawdown")
+    before = w.arm_path.read_bytes()
+    w.now += 10
+    assert w.run().tripped is True and w.arm_path.read_bytes() == before
 
 
 def test_09_flag_parsing():

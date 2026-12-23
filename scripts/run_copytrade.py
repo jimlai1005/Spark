@@ -369,7 +369,7 @@ def agent_rejected_in(records) -> bool:
 
 def handle_agent_expiry(agent_view: AgentView | None, *, state_root: Path,
                         notifier: Notifier, wind_down: Callable[[], None],
-                        now_ms: int) -> None:
+                        now_ms: int, flatten_enabled: bool = True) -> None:
     """代理授權到期前 15 分鐘自動平倉停跟（plan 2026-12-24 Task 5A／D13–D15）。
 
     每輪 `agent_watch.tick` 之後呼叫一次，做兩件互斥的事（視窗內外各一）：
@@ -384,6 +384,9 @@ def handle_agent_expiry(agent_view: AgentView | None, *, state_root: Path,
        （授權已不在鏈上＝已無法下單，平倉單只會被拒）。**寧可漏觸發也不可誤觸發**：
        vu 為 None、單位不對（`in_flatten_window` 對秒級誤值回 False）、已過期，全部不動。
 
+    `flatten_enabled=False`（`COPY_AGENT_EXPIRY_FLATTEN=false`）**只關掉 b（觸發）**，a（解鎖）
+    照常——否則誤觸後把開關關掉，`agent_expiry` 的鎖反而永遠解不開（plan R7）。
+
     `wind_down` 拋例外不得讓 cycle() 中斷也不得無聲：沿 `LeaderWatch._wind_down`／
     `CloseAllApplier.consume` 的既有作法——logger.exception ＋ critical，下一輪仍未熔斷就
     再試（trip 已寫下 ARM 才失敗的情況下，下一輪走既有已熔斷路徑，殘留暴險由 trip 自己
@@ -396,7 +399,7 @@ def handle_agent_expiry(agent_view: AgentView | None, *, state_root: Path,
         if (agent_view.status == "authorized" and vu is not None
                 and vu - now_ms > EXPIRY_FLATTEN_LEAD_S * 1000):
             rearm_after_agent_renewal(state_root, notifier)
-        if (agent_view.status in ("authorized", "unknown")
+        if (flatten_enabled and agent_view.status in ("authorized", "unknown")
                 and in_flatten_window(valid_until_ms=vu, now_ms=now_ms)
                 and not is_tripped(state_root)):
             notifier.critical(
@@ -883,10 +886,11 @@ def main(argv: list[str] | None = None) -> None:
             hb["agent"] = agent_watch.snapshot() if agent_watch else None
             # ⭐ U5：到期前 15 分鐘平倉停跟／續簽後解鎖。**不 return**：下面 `run_cycle`
             # 開頭的 `is_tripped` 短路會自然接手（與 owner_close 同一個設計理由）。
-            if agent_watch is not None and copy_settings.agent_expiry_flatten:
+            if agent_watch is not None:
                 handle_agent_expiry(agent_view, state_root=state_root, notifier=notifier,
                                     wind_down=expiry_wind_down,
-                                    now_ms=int(_now_s() * 1000))
+                                    now_ms=int(_now_s() * 1000),
+                                    flatten_enabled=copy_settings.agent_expiry_flatten)
             res = watch.refresh()
             if res is None:
                 # leader 已被撤銷、收尾已執行（或已大聲失敗）→ 本輪起零交易動作。
