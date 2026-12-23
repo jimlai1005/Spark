@@ -451,7 +451,7 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 | 5 | 完成（含 T4-fix1 `1868d68`） | `283cd0a` | 全套 4073 passed／ruff 乾淨／`loop.py`、`killswitch.py`、`orders.py`、`positions.py` 零改動／主線程親做三個變異全被抓到（對包裝物件 setattr、executor signer 不換、心跳覆寫用錯狀態） |
 | 5A | 完成（含主線程小修 R7） | `50f80d1`＋R7 修正 | 全套 4104 passed／ruff 乾淨／`killswitch.py` 對 main 只有新增 47 行、零刪除，`trip` 與既有 rearm 零改動／`loop.py`、`orders.py`、`positions.py` 零改動／主線程親做七個變異全被抓到（無遠期到期即解鎖、拿掉 is_tripped、收尾用錯 reason、忽略開關、unauthorized 也觸發、now 以秒傳入、rearm 不看 reason） |
 | 6 | 完成 | `66ff38e` | 全套 4143 passed／ruff 乾淨／`_resolve_agent`、`_agent_authz`、兩個端點已讀／主線程親做四個變異全被抓到（未上鏈就轉正、讀取失敗被快取、續簽忽略鏈上名字、續簽 payload 用了現有位址） |
-| 7 | 未開始 | | |
+| 7 | 完成（含主線程補測試） | `dfa11cd`＋補測試 | `npm test` 86 檔 902 passed（基線 863）／`npm run typecheck` 無錯／元件與 diff 已讀／新增 CSS 無紅框無底色（`--neg` 只用在文字）／主線程親做八個變異：七個被抓到（拿掉 renewable 閘門、`known=false` 當成功、409 不重試、說明常開、標籤覆寫不看狀態、已到期不標 danger、expectedSigner 寫錯），一個存活（任何錯誤都重試）→ 補兩條測試後被抓到。**未做畫面實看**（截圖檢查排在 Task 9 之後） |
 | 8 | 未開始 | | |
 | 9 | 未開始 | | |
 | 10 | 未開始 | | |
@@ -468,6 +468,7 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 - **R7（T5A 驗收，主線程裁決並自行修正）**：`COPY_AGENT_EXPIRY_FLATTEN=false` **只關「觸發平倉」，不關「續簽後解鎖」**（推翻 Task 5A 第 3 點「整段略過」的原文）。理由：開關的用途是誤觸時止血；若連解鎖一起關，關掉開關後 `agent_expiry` 的鎖反而永遠解不開。`handle_agent_expiry` 多一個參數 `flatten_enabled`。
 - **R8（T5A 回報，主線程認可）**：解鎖判準用「`authorized` 且剩餘 > 900 秒」而非「不在視窗內」（已過期的到期時刻不在視窗內，卻不是續簽的證據）；觸發只接受 `authorized`／`unknown`；`rearm_after_agent_renewal` 與既有兩條 rearm 一樣不檢查 ARM 的 `phase`；引擎的牆鐘集中在 `scripts/run_copytrade._now_s()`。觸發前另發一則 critical 預告。
 - **R9（T6 回報，主線程認可）**：預備位址已在鏈上但 `keysvc.promote` 失敗且確實沒轉正 → 回 `authorized: true`（到期資訊取自預備位址的鏈上登記）、DB 不動、下一次請求再試轉正——以鏈上為準（D4），引擎本來就能用預備檔（D8）；判成「已到期」會誤導客戶。`promote` 回錯誤後立刻重讀 `keysvc.address`，已等於預備位址就更新 DB。confirm 在 DB 無 agent 時回 409 `no_agent`。`status.agent` 鍵永遠存在（inactive 時為 null）。
+- **R10（T7 回報，主線程認可）**：(a) `api.test.ts` 的手寫函式數 32→34（新增兩個續簽函式）。(b)「授權已到期」徽章用中性灰（`--text-dim`／`--inset`），不用琥珀或紅——到期的嚴重度由到期日那一列的文字顏色表達（2026-09-29 不放嚇人警示裁決）。(c) `StatusCard` 只在 `status.agent != null` 時掛 `AgentAuthRow`（舊後端、未啟用的帳號整列不出現）。(d) `loginAddress` 為空時按鈕 disabled。(e) confirm 的「5 次」＝含第一次共 5 次、間隔 2 秒；只有 409 `not_yet_onchain` 重試，其餘錯誤（502、409 `no_agent`）不重試、直接顯示中性的「確認中」（主線程補測試釘住）。(f) `retryDelayMs` 為測試用 prop。(g) 說明提示：滑鼠 hover、鍵盤 focus、點擊（觸控）三種開啟，Esc／移出／失焦／再點／點外部收起；說明元素 `position:absolute`＋`hidden`，不撐開版面。
 
 ### Task 7 用的 API 介面（T6 實作結果，主線程已讀過程式核對）
 
