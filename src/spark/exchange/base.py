@@ -5,6 +5,8 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
+from spark.agent_authz import AgentApproval
+
 # Signer：keystore 回傳、可被 adapter 拿去簽 EIP-712 的物件（Phase 1 為 eth_account LocalAccount）。
 Signer = Any
 
@@ -183,6 +185,12 @@ class ExchangeAdapter(ABC):
     def query_max_builder_fee(self, user: str, builder: str) -> int: ...
     @abstractmethod
     def query_builder_accrued(self, builder: str) -> Decimal: ...
+    @abstractmethod
+    def query_agents(self, user: str) -> list[AgentApproval]:
+        """使用者鏈上目前的代理授權（extraAgents）：位址（小寫）＋登記名＋到期時刻（ms）。
+        解析一律走 `spark.agent_authz.parse_extra_agents`（引擎與 API 同一個解讀）。
+        回應形狀不對 → ValueError——**不得**退成空清單（空清單＝沒有任何授權，D5）。"""
+        ...
     @abstractmethod
     def query_agent_addresses(self, user: str) -> list[str]:
         """使用者鏈上目前已授權的 agent 地址清單（extraAgents），小寫正規化供同基準比對

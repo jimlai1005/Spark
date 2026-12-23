@@ -5,6 +5,7 @@ import urllib.request
 import urllib.error
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, Context, ROUND_HALF_EVEN
+from spark.agent_authz import AgentApproval, parse_extra_agents
 from spark.config import CSV_BASE_URLS
 from spark.exchange.base import (
     USER_FILLS_PAGE_LIMIT, ExchangeAdapter, FillsTruncatedError, Order, BuilderCode,
@@ -113,12 +114,16 @@ class HyperliquidAdapter(ExchangeAdapter):
             f"userAbstraction 回應形狀無法解讀（{type(raw).__name__}）——"
             "不猜測模式，請人工檢查上游 schema")
 
-    def query_agent_addresses(self, user: str) -> list[str]:
+    def query_agents(self, user: str) -> list[AgentApproval]:
         # SDK 無 wrapper，需 raw post（同 query_max_builder_fee 的 Task 0 findings）。
-        # 正規化小寫：1:1 對照 publicapi/hl.py 的 agent_addresses——同一條鏈上事實
-        # （extraAgents）由兩個獨立模組查詢，正規化方式須一致才能同基準比對（工程原則 1）。
-        agents = self._info.post("/info", {"type": "extraAgents", "user": user})
-        return [a["address"].lower() for a in agents if a.get("address")]
+        # 解析一律交給 agent_authz.parse_extra_agents：同一條鏈上事實（extraAgents）由
+        # 兩個獨立模組查詢（本類與 publicapi/hl.py），解讀方式須單一來源才能同基準比對
+        # （工程原則 1）。回應非 list → ValueError，不退成空清單（D5）。
+        raw = self._info.post("/info", {"type": "extraAgents", "user": user})
+        return parse_extra_agents(raw)
+
+    def query_agent_addresses(self, user: str) -> list[str]:
+        return [a.address for a in self.query_agents(user)]
 
     def fetch_builder_fills(self, builder: str, day: date) -> list[Fill]:
         # stats-data S3 key 為小寫；checksum（mixed-case）地址在 URL 上會 403 → 誤判無 fills。

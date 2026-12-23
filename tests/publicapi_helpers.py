@@ -6,6 +6,7 @@ from decimal import Decimal
 from eth_account import Account
 from eth_account.messages import encode_defunct
 
+from spark.agent_authz import AgentApproval
 from spark.keysvc.client import KeysvcError
 from spark.publicapi.app import create_app
 from spark.publicapi.config import ApiConfig
@@ -70,6 +71,22 @@ class FakeKeysvc:
         return self.generated[account_id]
 
 
+class _AgentsByUser(dict):
+    """`FakeHL.agents`：既是 dict（既有測試寫 `hl.agents[wallet] = [addr, ...]` 塞鏈上狀態），
+    也可呼叫（對齊 `HLGateway.agents(user) -> list[AgentApproval]`）。兩個用法共用同一個名字，
+    是因為 plan 規定讀取端叫 `agents`，而既有測試已把這個名字當成 dict 在用。"""
+
+    def __init__(self, owner: "FakeHL"):
+        super().__init__()
+        self._owner = owner
+
+    def __call__(self, user: str) -> list[AgentApproval]:
+        o = self._owner
+        return [AgentApproval(address=a.lower(), name=o.agent_names.get(a.lower(), ""),
+                              valid_until_ms=o.agent_valid_until_ms.get(a.lower()))
+                for a in self.get(user.lower(), [])]
+
+
 class FakeHL:
     """模擬 HLGateway（唯讀）；鏈上狀態由測試直接塞（模擬前端直送 HL 後授權上鏈）。
     鍵一律小寫（同 normalize 基準）。刻意與真 HLGateway 同面：無任何提交方法。"""
@@ -77,7 +94,11 @@ class FakeHL:
     def __init__(self):
         self.account_values: dict[str, Decimal] = {}
         self.max_fees: dict[tuple[str, str], int] = {}
-        self.agents: dict[str, list[str]] = {}
+        self.agents = _AgentsByUser(self)
+        # extraAgents 的登記名／到期時刻（ms）：鍵為代理位址（小寫）；未列者 name=""、
+        # valid_until_ms=None。`agents()` 與 `agent_addresses()` 讀同一份 self.agents。
+        self.agent_names: dict[str, str] = {}
+        self.agent_valid_until_ms: dict[str, int] = {}
         # ops（跨客戶聚合）用：per-address fills ＋ 可注入的 per-address 查詢失敗，
         # 讓「一個客戶壞不影響其他客戶」能被實測而非口頭保證。
         self.fills: dict[str, list] = {}
@@ -191,7 +212,7 @@ class FakeHL:
         return self.max_fees.get((user.lower(), builder.lower()), 0)
 
     def agent_addresses(self, user: str) -> list[str]:
-        return [a.lower() for a in self.agents.get(user.lower(), [])]
+        return [a.address for a in self.agents(user)]
 
     def get_fills_detail(self, address: str, start, end) -> list[dict]:
         err = self.fills_detail_error.get(address.lower())

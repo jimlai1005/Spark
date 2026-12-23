@@ -2,6 +2,7 @@
 from collections import defaultdict
 from datetime import date, datetime
 from decimal import Decimal
+from spark.agent_authz import AgentApproval
 from spark.exchange.base import (
     ExchangeAdapter, Order, BuilderCode, Fill, TxResult, OrderResult,
     OpenOrder, Position, AccountSnapshot, AccountTotal, EquityView, UserFill, LedgerFlow,
@@ -30,6 +31,7 @@ class FakeAdapter(ExchangeAdapter):
                  mids=None, sz_decimals=None, daily_abs_pnl=(),
                  cancel_ok=True, modify_ok=True, market_open_ok=True,
                  close_reduce_only_ok=True, update_leverage_ok=True, extra_agents=(),
+                 extra_agent_names=None, extra_agent_valid_until_ms=None,
                  user_abstraction="disabled", ledger_flows=None, active_asset_leverage=None,
                  referred_by=None, referred_by_raises=None,
                  set_referrer_result=None, set_referrer_raises=None,
@@ -41,6 +43,10 @@ class FakeAdapter(ExchangeAdapter):
         # 鏈上 extraAgents 模擬（小寫正規化，同 HyperliquidAdapter.query_agent_addresses）；
         # onboarding 的 drift 測試用此注入「目前有效的 agent 地址」。
         self._extra_agents = [a.lower() for a in extra_agents]
+        # 位址（小寫）→ 登記名／到期時刻 ms；未列者 name=""、valid_until_ms=None。
+        self._extra_agent_names = {a.lower(): n for a, n in (extra_agent_names or {}).items()}
+        self._extra_agent_valid_until_ms = {
+            a.lower(): v for a, v in (extra_agent_valid_until_ms or {}).items()}
         # account abstraction 模式。預設 "disabled" ＝ HL 的 standard 模式（我方
         # builder 位址目前的實測值），也就是**合規**的那一邊——預設合規讓既有測試
         # 不必逐一注入；不合規的情境由測試顯式設定，才看得出是刻意的。
@@ -91,6 +97,12 @@ class FakeAdapter(ExchangeAdapter):
     def query_agent_addresses(self, user: str) -> list[str]:
         self.calls["query_agent_addresses"].append({"user": user})
         return list(self._extra_agents)
+
+    def query_agents(self, user: str) -> list[AgentApproval]:
+        self.calls["query_agents"].append({"user": user})
+        return [AgentApproval(address=a, name=self._extra_agent_names.get(a, ""),
+                              valid_until_ms=self._extra_agent_valid_until_ms.get(a))
+                for a in self._extra_agents]
 
     def query_user_abstraction(self, user: str) -> str:
         self.calls["query_user_abstraction"].append({"user": user})

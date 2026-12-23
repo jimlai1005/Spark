@@ -11,6 +11,7 @@ from decimal import Decimal
 
 import httpx
 
+from spark.agent_authz import AgentApproval, parse_extra_agents
 from spark.config import API_URLS, EXPLORER_URLS
 from spark.exchange.base import USER_FILLS_PAGE_LIMIT, UserFill
 from spark.publicapi.hl_budget import (INTERACTIVE_SCOPE, INTERACTIVE_WAIT_S,
@@ -447,10 +448,15 @@ class HLGateway:
             raise ValueError(f"userFillsByTime 回應非 list: {type(raw).__name__}")
         return raw
 
+    def agents(self, user: str) -> list[AgentApproval]:
+        """使用者鏈上目前的代理授權（extraAgents）。解析交給 `agent_authz.parse_extra_agents`
+        （與引擎端同一個函式）；回應非 list → ValueError，不退成空清單。"""
+        raw = self._info({"type": "extraAgents", "user": user}, "HL extraAgents 查詢")
+        return parse_extra_agents(raw)
+
     def agent_addresses(self, user: str) -> list[str]:
         """使用者已授權的 agent 地址清單（extraAgents）；小寫正規化供同基準比對。"""
-        agents = self._info({"type": "extraAgents", "user": user}, "HL extraAgents 查詢")
-        return [a["address"].lower() for a in agents if a.get("address")]
+        return [a.address for a in self.agents(user)]
 
     def get_fills_detail(self, address: str, start: datetime, end: datetime) -> list[dict]:
         """時間窗成交明細，供客戶自助查帳頁用（`/api/me/fills`，M3 round2 Task 7）。
