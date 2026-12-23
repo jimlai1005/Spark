@@ -445,8 +445,8 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 | Task | 狀態 | commit | 主線程親跑的驗收 |
 |---|---|---|---|
 | 1 | 完成 | `1ea7b27` | 全套 3945 passed／ruff 乾淨／`extraAgents` 兩處皆經 `parse_extra_agents`／介面與 plan 一致 |
-| 2 | 未開始 | | |
-| 3 | 未開始 | | |
+| 2 | 完成 | `3b9ac44` | 全套 3981 passed／ruff 乾淨／payload handler 已讀 |
+| 3 | 完成 | `34b51a3` | 全套 3981 passed／`promote_staged` 順序已讀（link→replace）／分派改查表 |
 | 4 | 未開始 | | |
 | 5 | 未開始 | | |
 | 5A | 未開始 | | |
@@ -460,3 +460,4 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 
 - **R1（T1 回報，2026-12-24）**：`tests/publicapi_helpers.py` 的 `FakeHL.agents` 維持 dict 子類 `_AgentsByUser`（同時支援 `hl.agents[k] = [...]` 與 `hl.agents(user)`），**不改**既有四個測試。登記名與到期時刻用 `FakeHL.agent_names`／`FakeHL.agent_valid_until_ms`（鍵＝小寫位址）。Task 6 需要「`hl.agents` 拋例外」時，在 `FakeHL` 加一個屬性 `agents_error: Exception | None = None`，`agents(user)` 被呼叫時若不為 None 就拋它——只加這一個注入點。
 - **R2（T1 回報）**：`extraAgents` 回應不是 list 時，兩個讀取端現在都拋 `ValueError`（原本是 `TypeError`／`AttributeError`）。Task 5、6 處理讀取失敗時一律 `except Exception`（D5：任何讀取失敗都是 unknown），不得只接特定型別。
+- **R3（T3 回報，主線程認可）**：`promote_staged` 轉正前先檢查預備檔權限（不安全 → `PermissionError`）；同一秒重試時 retired 檔已存在且與 `agent.key` 同 inode 視為已連好；`handle_promote` 在 `os.replace` 成功後讀新正式檔失敗會回 `internal`（實際已轉正）——Task 6 的解析順序步驟 2（比對 `keysvc.address`）負責接住這種情形，**Task 6 的測試要涵蓋它**（`promote` 回錯誤但 `keysvc.address` 已是新位址 → DB 仍被更新）。
