@@ -51,7 +51,9 @@ from spark.publicapi.contact import (ContactValidationError, SmtpMailer,
                                      build_contact_email, clip, decoy_ticket, notify_text,
                                      PAGE_URL_MAX, USER_AGENT_MAX, validate_contact)
 from spark.filet.user_leaders import load_user_leaders, merge_leaders, record_user_leader
-from spark.agent_authz import agent_name_with_expiry, approval_valid_until_ms
+from spark.agent_authz import (RENEW_BUTTON_DAYS, AgentApproval,
+                               agent_name_with_expiry, approval_valid_until_ms,
+                               days_left, find_agent)
 from spark.keysvc.client import KeysvcError
 from spark.publicapi.approvals import build_approve_agent, build_approve_builder_fee
 from spark.publicapi.billing import (PENDING_CHECKOUT_TTL_S, BillingError,
@@ -718,12 +720,17 @@ EXPLORE_BUDGET_NOTE = (
 
 
 def _dashboard_status(mine, hb: "HeartbeatRead", acct: dict | None,
-                      leaders_path: str, exchange_dir: str) -> dict:
+                      leaders_path: str, exchange_dir: str,
+                      agent: dict | None = None) -> dict:
     """狀態塊：state 四態＋護欄。`mine is None`（未活化）→ `inactive`，其餘全
-    null——沒有引擎在追蹤這個帳號，任何跟單相關的數字都無從談起。"""
+    null——沒有引擎在追蹤這個帳號，任何跟單相關的數字都無從談起。
+
+    `agent`（代理授權到期資訊，plan 2026-12-24 D11/Task 6）原樣放進回傳 dict，
+    **不參與 state 判定**：state 仍是封閉的四態，不加第五態。"""
     if mine is None:
         return {
             "strategy_name": None, "state": "inactive", "following_days": None,
+            "agent": agent,
             "signal_source_ok": None, "close_request": None,
             "guards": {"scale": {"now": None, "max": None},
                       "leverage": {"now": None, "max": None},
@@ -754,6 +761,7 @@ def _dashboard_status(mine, hb: "HeartbeatRead", acct: dict | None,
                      in _HEALTHY_CYCLE_RESULTS)
     return {
         "strategy_name": strategy_name, "state": state, "following_days": None,
+        "agent": agent,
         "signal_source_ok": bool(hb.fresh and not pause_unknown and last_cycle_ok),
         "close_request": close_request,
         "guards": _dashboard_guards(hb, mine, acct, leaders_path),
@@ -4532,6 +4540,120 @@ def create_app(cfg: ApiConfig, store: ApiStore, keysvc, hl, now_fn=time.time,
                               "自行移除。",
         }
 
+    # ---------- 代理授權到期與續簽（plan 2026-12-24 Task 6） ----------
+    # ⭐ 三條紅線：(1) 轉正只能發生在 API **親自查到**預備位址已在鏈上 `extraAgents`
+    # 之後（D9）；(2) 讀不到鏈上資料 ≠ 未授權（D5）——`known False`，不顯示已到期；
+    # (3) 端點沒有 account 參數，一律由 session 衍生。鏈上 `extraAgents` 是授權的
+    # 唯一真相（D4），解讀一律經 `spark.agent_authz`（與引擎同源）。
+    AGENT_AUTHZ_CACHE_TTL_S = 300.0
+    _agent_authz_cache: dict[str, tuple[float, dict]] = {}
+    _agent_authz_lock = threading.Lock()
+
+    def _agent_iso(ms: int) -> str:
+        return datetime.fromtimestamp(ms / 1000, timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ")
+
+    def _agent_result(*, authorized: bool, approval: AgentApproval | None,
+                      now_ms: int) -> dict:
+        vu = approval.valid_until_ms if approval is not None else None
+        left = days_left(vu, now_ms) if vu is not None else None
+        return {
+            "known": True, "authorized": authorized,
+            "valid_until": _agent_iso(vu) if vu is not None else None,
+            "days_left": left,
+            "renewable": (not authorized) or (left is not None
+                                              and left <= RENEW_BUTTON_DAYS),
+        }
+
+    _AGENT_UNKNOWN = {"known": False, "authorized": None, "valid_until": None,
+                      "days_left": None, "renewable": False}
+
+    def _resolve_agent(account_id: str, agents: list[AgentApproval]) -> dict | None:
+        """以**同一份** `agents`（一次 `hl.agents` 的結果）判斷授權，並做 DB 自癒／轉正。
+        DB 無 `agent_address`（未 onboarding）→ None。解析順序見 plan Task 6。"""
+        db_addr = store.get_agent_address(account_id)
+        if not db_addr:
+            return None
+        now_ms = int(now_fn() * 1000)
+
+        def _ok(approval: AgentApproval) -> dict:
+            return _agent_result(authorized=True, approval=approval, now_ms=now_ms)
+
+        # 1. DB 位址在鏈上清單
+        hit = find_agent(agents, db_addr)
+        if hit is not None:
+            return _ok(hit)
+
+        def _keysvc_address() -> str | None:
+            try:
+                return keysvc.address(account_id).lower()
+            except (KeysvcError, OSError) as e:  # 視同該步驟不成立，不拋（D5）
+                logger.error("keysvc address 失敗 account=%s: %s", account_id, e)
+                return None
+
+        # 2. 正式檔位址已在鏈上、但 DB 是舊的（DB 自癒；涵蓋「轉正了但 DB 沒寫」）
+        key_addr = _keysvc_address()
+        if key_addr is not None and key_addr != db_addr.lower():
+            hit = find_agent(agents, key_addr)
+            if hit is not None:
+                store.set_agent_address(account_id, key_addr)
+                logger.warning("agent 地址自癒：DB 與 keystore 正式檔不一致，已改以鏈上為準 "
+                               "account=%s old=%s new=%s", account_id, db_addr, key_addr)
+                return _ok(hit)
+
+        # 3. 預備檔位址已在鏈上 → 轉正（只在親自查到鏈上有之後）
+        try:
+            staged = keysvc.staged_address(account_id)
+        except (KeysvcError, OSError) as e:
+            logger.error("keysvc staged_address 失敗 account=%s: %s", account_id, e)
+            staged = None
+        if staged is not None:
+            staged = staged.lower()
+            hit = find_agent(agents, staged)
+            if hit is not None:
+                try:
+                    new_addr = keysvc.promote(account_id).lower()
+                except (KeysvcError, OSError) as e:
+                    logger.error("keysvc promote 失敗 account=%s: %s", account_id, e)
+                    # R3：promote 可能在 os.replace 成功後才回錯誤（實際已轉正）。
+                    # 重讀正式檔位址；已是預備位址就照樣更新 DB。
+                    new_addr = _keysvc_address()
+                    if new_addr != staged:
+                        # 確實沒轉正：不動 DB，下一次請求再試。預備位址已在鏈上，
+                        # 引擎（D8）用得上，授權以鏈上為準（D4）。
+                        return _ok(hit)
+                store.set_agent_address(account_id, new_addr)
+                logger.info("agent 預備金鑰已轉正 account=%s agent=%s", account_id, new_addr)
+                return _ok(hit)
+
+        # 4. 鏈上沒有我方任何一把：確實未授權（已到期或被取代／移除）
+        return _agent_result(authorized=False, approval=None, now_ms=now_ms)
+
+    def _agent_cache_put(account_id: str, result: dict) -> None:
+        with _agent_authz_lock:
+            _agent_authz_cache[account_id] = (now_fn(), result)
+
+    def _agent_authz(address: str, account_id: str, *, fresh: bool = False) -> dict | None:
+        """儀表板／confirm 用：回 `{known, authorized, valid_until, days_left, renewable}`；
+        DB 無 agent → None。300 秒行程內快取（鍵＝account_id）；`fresh=True` 略過並覆寫。
+        `hl.agents` 任何例外 → `known False`（D5），**不快取**。"""
+        if not fresh:
+            with _agent_authz_lock:
+                cached = _agent_authz_cache.get(account_id)
+            if cached is not None and now_fn() - cached[0] < AGENT_AUTHZ_CACHE_TTL_S:
+                return dict(cached[1])
+        if not store.get_agent_address(account_id):
+            return None
+        try:
+            agents = hl.agents(address)
+        except Exception as e:  # noqa: BLE001 — D5/R2：任何讀取失敗都是 unknown
+            logger.error("extraAgents 讀取失敗 account=%s: %s", account_id, e)
+            return dict(_AGENT_UNKNOWN)
+        result = _resolve_agent(account_id, agents)
+        if result is not None:
+            _agent_cache_put(account_id, result)
+        return dict(result) if result is not None else None
+
     @app.get("/api/me/dashboard")
     def me_dashboard(address: str = Depends(_require_session)):
         """使用者 Dashboard 六塊 ＋ 持倉的**唯一資料源**（Task 13）。每一塊獨立
@@ -4588,8 +4710,12 @@ def create_app(cfg: ApiConfig, store: ApiStore, keysvc, hl, now_fn=time.time,
             if equity_block is not None:
                 equity_block["ret_30d_pct"] = ret_30d
 
+        # 代理授權到期資訊（plan 2026-12-24 D11/D12）：未活化 → None；`_agent_authz`
+        # 自己處理鏈上讀取失敗（known False），這裡的 `_safe_block` 只兜底 DB 等意外。
+        agent_block = (_safe_block("agent", _agent_authz, address, account_id)
+                       if mine is not None else None)
         status_block = _safe_block("status", _dashboard_status, mine, hb, acct,
-                                   cfg.leaders_path, cfg.exchange_dir)
+                                   cfg.leaders_path, cfg.exchange_dir, agent_block)
         sync_block = _safe_block("sync", _dashboard_sync, ref, hl, mine, hb,
                                  positions, now_s)
         fees_month_block = _safe_block("fees_month", _dashboard_fees_month,
@@ -4610,6 +4736,66 @@ def create_app(cfg: ApiConfig, store: ApiStore, keysvc, hl, now_fn=time.time,
             "risk_controls_enabled": risk_controls_enabled,
             "updated_at": int(now_s),
         })
+
+    @app.post("/api/me/agent/renewal/payload")
+    def me_agent_renewal_payload(body: ChainIdBody,
+                                 address: str = Depends(_require_session)):
+        """續簽第一步：備好預備金鑰（keysvc stage，冪等）並回待簽 `approveAgent`。
+        新位址＋鏈上目前登記的同名（D3）才會取代舊的；效期同 onboarding（D1）。
+        沒有 account 參數：account 由 session 衍生。"""
+        account_id = derive_account_id(address)
+        if not store.get_agent_address(account_id):
+            raise HTTPException(status_code=409, detail={
+                "code": "no_agent", "message": "尚未生成 agent，無法續簽"})
+        if body.chain_id <= 0:
+            raise HTTPException(status_code=400, detail="chain_id 不合法")
+        # 取名與解析共用同一份鏈上清單（不為了取名再查第二次）；讀不到＝不能判斷
+        # 該不該先轉正、也取不到名字 → 拒絕（不猜）。
+        try:
+            agents = hl.agents(address)
+        except Exception as e:  # noqa: BLE001 — R2：任何讀取失敗都一樣處理
+            logger.error("extraAgents 讀取失敗 account=%s: %s", account_id, e)
+            raise HTTPException(status_code=502,
+                                detail="鏈上授權狀態暫時無法讀取") from e
+        # 先把「已上鏈但還沒轉正」的預備金鑰轉正，再備新的預備金鑰
+        result = _resolve_agent(account_id, agents)
+        if result is not None:
+            _agent_cache_put(account_id, result)
+        current = store.get_agent_address(account_id)  # 自癒／轉正之後的位址
+        try:
+            new_addr = normalize_address(keysvc.stage(account_id))
+        except (KeysvcError, OSError) as e:  # 安全關鍵路徑大聲失敗（工程原則 3）
+            logger.error("keysvc stage 失敗 account=%s: %s", account_id, e)
+            raise HTTPException(status_code=502, detail="金鑰服務暫時不可用") from e
+        approval = find_agent(agents, current) if current else None
+        name = (approval.name if approval is not None else "") or cfg.agent_name
+        valid_until_ms = approval_valid_until_ms(int(now_fn() * 1000))
+        typed_data, _action = build_approve_agent(
+            agent_address=new_addr,
+            agent_name=agent_name_with_expiry(name, valid_until_ms),
+            wallet_chain_id=body.chain_id, is_mainnet=cfg.is_mainnet)
+        return {"typed_data": typed_data, "agent_address": new_addr,
+                "valid_until": _agent_iso(valid_until_ms)}
+
+    @app.post("/api/me/agent/renewal/confirm")
+    def me_agent_renewal_confirm(address: str = Depends(_require_session)):
+        """續簽第二步（客戶簽完、送 HL 之後）：API 親自查鏈上，預備位址已在清單才轉正。
+        預備檔仍在＝尚未完成轉正（還沒上鏈或轉正失敗）→ 409 `not_yet_onchain`。"""
+        account_id = derive_account_id(address)
+        result = _agent_authz(address, account_id, fresh=True)
+        if result is None:
+            raise HTTPException(status_code=409, detail={
+                "code": "no_agent", "message": "尚未生成 agent，無法續簽"})
+        try:
+            staged = keysvc.staged_address(account_id)
+        except (KeysvcError, OSError) as e:
+            logger.error("keysvc staged_address 失敗 account=%s: %s", account_id, e)
+            raise HTTPException(status_code=502, detail="金鑰服務暫時不可用") from e
+        if staged is not None:
+            raise HTTPException(status_code=409, detail={
+                "code": "not_yet_onchain",
+                "message": "新授權尚未在鏈上生效（或轉正未完成），請稍後再試"})
+        return result
 
     @app.get("/api/me/fees")
     def me_fees(period: str = "this_month", address: str = Depends(_require_session)):

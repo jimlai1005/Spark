@@ -51,6 +51,18 @@ class FakeKeysvc:
         self.generated: dict[str, str] = {}
         self.fail: Exception | None = None          # generate 的注入失敗
         self.address_fail: Exception | None = None  # address 的注入失敗
+        # --- 預備金鑰／轉正（plan 2026-12-24 Task 6）：鏡像真 client 的語意 ---
+        self.staged: dict[str, str] = {}            # account_id → 預備位址
+        self.stage_calls: list[str] = []            # 每次 stage 收到的 account_id
+        self.promote_calls: list[str] = []          # 每次 promote 收到的 account_id
+        self.stage_fail: Exception | None = None
+        self.staged_fail: Exception | None = None
+        self.promote_fail: Exception | None = None  # promote 失敗且**未**轉正
+        # promote 的「實際已轉正但回錯誤」殘局（handle_promote 在 os.replace 成功後
+        # 讀新正式檔失敗會回 internal，見 plan R3）：先換檔、再拋這個例外。
+        self.promote_swaps_then_raises: Exception | None = None
+        # 假私鑰：絕不經任何 fake 方法回傳；測試用它斷言 API 回應與 log 不含私鑰字串。
+        self.secret_keys: dict[str, str] = {}
 
     def generate(self, account_id: str) -> str:
         if self.fail is not None:
@@ -70,6 +82,32 @@ class FakeKeysvc:
                               code="missing")
         return self.generated[account_id]
 
+    def stage(self, account_id: str) -> str:
+        self.stage_calls.append(account_id)
+        if self.stage_fail is not None:
+            raise self.stage_fail
+        if account_id not in self.staged:   # 冪等：已有預備檔不重生
+            self.staged[account_id] = "0x" + secrets.token_hex(20)
+            self.secret_keys[account_id + ":staged"] = secrets.token_hex(32)
+        return self.staged[account_id]
+
+    def staged_address(self, account_id: str) -> str | None:
+        if self.staged_fail is not None:
+            raise self.staged_fail
+        return self.staged.get(account_id)
+
+    def promote(self, account_id: str) -> str:
+        self.promote_calls.append(account_id)
+        if self.promote_fail is not None:
+            raise self.promote_fail
+        if account_id not in self.staged:
+            raise KeysvcError(f"keysvc 失敗: account {account_id} 無預備金鑰",
+                              code="missing")
+        self.generated[account_id] = self.staged.pop(account_id)
+        if self.promote_swaps_then_raises is not None:
+            raise self.promote_swaps_then_raises
+        return self.generated[account_id]
+
 
 class _AgentsByUser(dict):
     """`FakeHL.agents`：既是 dict（既有測試寫 `hl.agents[wallet] = [addr, ...]` 塞鏈上狀態），
@@ -82,6 +120,9 @@ class _AgentsByUser(dict):
 
     def __call__(self, user: str) -> list[AgentApproval]:
         o = self._owner
+        o.agents_calls += 1
+        if o.agents_error is not None:
+            raise o.agents_error
         return [AgentApproval(address=a.lower(), name=o.agent_names.get(a.lower(), ""),
                               valid_until_ms=o.agent_valid_until_ms.get(a.lower()))
                 for a in self.get(user.lower(), [])]
@@ -99,6 +140,10 @@ class FakeHL:
         # valid_until_ms=None。`agents()` 與 `agent_addresses()` 讀同一份 self.agents。
         self.agent_names: dict[str, str] = {}
         self.agent_valid_until_ms: dict[str, int] = {}
+        # plan R1：`agents(user)` 被呼叫時若不為 None 就拋它（模擬 extraAgents 讀取失敗）；
+        # `agents_calls` 計 `agents(user)` 的呼叫次數（快取測試用）。
+        self.agents_error: Exception | None = None
+        self.agents_calls = 0
         # ops（跨客戶聚合）用：per-address fills ＋ 可注入的 per-address 查詢失敗，
         # 讓「一個客戶壞不影響其他客戶」能被實測而非口頭保證。
         self.fills: dict[str, list] = {}
