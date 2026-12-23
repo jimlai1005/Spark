@@ -91,6 +91,10 @@ class CopySettings:
     # 使用者 2026-11-22 裁決）；要關閉某帳戶在其 env 設 `COPY_MIRROR_TRIGGERS=false`。
     # 關閉時所有觸發單在 `_build_desired` 略過並發一則 warn，不下任何觸發單（D5）。
     mirror_triggers: bool = True
+    # 代理授權到期前 15 分鐘自動平倉停跟（plan 2026-12-24 U5／D16）。預設開；出問題時
+    # 在該帳戶 env 設 `COPY_AGENT_EXPIRY_FLATTEN=false` 即可不重新部署地關掉（關閉＝
+    # 引擎完全不做到期平倉也不做到期解鎖，其餘代理授權監看照舊）。
+    agent_expiry_flatten: bool = True
     interval_s: int = 60  # 每分鐘（刻意覆蓋 hl 的 hourly CHECK_MINUTE=55）
     modify_policy: str = "modify-first"  # 或 "cancel-place"；預設不得改（等 T1.3）
     # 拍板 #2：回撤自動全平預設開。設 False 時為**軟暫停**：breach 的輪次發 critical
@@ -281,6 +285,9 @@ class CopySettings:
             live_trading=_env_bool("COPY_LIVE_TRADING", str(cls.live_trading).lower(), env),
             mirror_triggers=_env_bool(
                 "COPY_MIRROR_TRIGGERS", str(cls.mirror_triggers).lower(), env
+            ),
+            agent_expiry_flatten=_env_bool(
+                "COPY_AGENT_EXPIRY_FLATTEN", str(cls.agent_expiry_flatten).lower(), env
             ),
             interval_s=_env_int("COPY_INTERVAL_S", str(cls.interval_s), env),
             modify_policy=_env_str("COPY_MODIFY_POLICY", cls.modify_policy, env),

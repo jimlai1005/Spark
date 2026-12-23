@@ -97,14 +97,16 @@ from pathlib import Path
 from typing import Callable
 
 from spark.config import Settings
-from spark.copytrade.agent_watch import AgentWatch, is_agent_rejection
+from spark.copytrade.agent_watch import (EXPIRY_FLATTEN_LEAD_S, AgentView, AgentWatch,
+                                         in_flatten_window, is_agent_rejection)
 from spark.copytrade.config import CopySettings
 from spark.copytrade.equity import perp_equity_view, sample_coverage, update_lifetime_peak
 from spark.copytrade.executor import ActionExecutor, ActionRecord, VirtualBook
-from spark.copytrade.killswitch import (ALERTS_LOG_RELPATH, REASON_LEADER_REVOKED,
-                                        REASON_OWNER_CLOSE, DrawdownStatus,
-                                        announce_owner_close_history, check_drawdown,
-                                        count_alerts, halt_status, is_tripped, trip)
+from spark.copytrade.killswitch import (ALERTS_LOG_RELPATH, REASON_AGENT_EXPIRY,
+                                        REASON_LEADER_REVOKED, REASON_OWNER_CLOSE,
+                                        DrawdownStatus, announce_owner_close_history,
+                                        check_drawdown, count_alerts, halt_status,
+                                        is_tripped, rearm_after_agent_renewal, trip)
 from spark.copytrade.loop import main_loop, run_cycle, tripped_report
 from spark.copytrade.notifier import NullNotifier, Notifier, TelegramNotifier
 from spark.copytrade.orders import ReconcileState
@@ -313,6 +315,12 @@ def make_referral_applier(*, account_id: str | None, settings: CopySettings,
         notifier=notifier)
 
 
+def _now_s() -> float:
+    """引擎的牆鐘（秒）。`AgentWatch` 與 `handle_agent_expiry` 的判定共用**這一個**時鐘來源
+    （工程原則 1：到期時刻與「現在」必須同源）；測試以 monkeypatch 此函式注入假時鐘。"""
+    return time.time()
+
+
 def make_agent_watch(*, ks, account_id: str | None, user_addr: str, signer, adapter, ex,
                      notifier: Notifier, state_root: Path) -> AgentWatch | None:
     """建立引擎的代理授權監看（plan 2026-12-24 Task 5）；不適用 → None（行為與以前逐位元組相同）。
@@ -342,7 +350,8 @@ def make_agent_watch(*, ks, account_id: str | None, user_addr: str, signer, adap
         key_signature=lambda: ks.key_files_signature(account_id),
         staged_mtime_s=lambda: ks.staged_mtime_s(account_id),
         rebind=_rebind, notifier=notifier,
-        state_path=state_root / "var" / "copytrade" / "agent_alerts.json")
+        state_path=state_root / "var" / "copytrade" / "agent_alerts.json",
+        now_s=lambda: _now_s())     # 晚綁定：測試可替換 `_now_s`
 
 
 def agent_rejected_in(records) -> bool:
@@ -356,6 +365,57 @@ def agent_rejected_in(records) -> bool:
         if isinstance(err, str) and is_agent_rejection(err):
             return True
     return False
+
+
+def handle_agent_expiry(agent_view: AgentView | None, *, state_root: Path,
+                        notifier: Notifier, wind_down: Callable[[], None],
+                        now_ms: int) -> None:
+    """代理授權到期前 15 分鐘自動平倉停跟（plan 2026-12-24 Task 5A／D13–D15）。
+
+    每輪 `agent_watch.tick` 之後呼叫一次，做兩件互斥的事（視窗內外各一）：
+
+    a. **解鎖**：本輪授權判定 `authorized`、到期時刻已知且**距今超過 900 秒**（＝已續簽到
+       遠期）→ `rearm_after_agent_renewal`（它自己只認 reason＝`agent_expiry` 的鎖，
+       其他原因的鎖一個字都不動）。判準用「剩餘 > 900 秒」而不是「不在視窗內」：到期時刻
+       已過的值（時鐘偏差、陳舊）不在視窗內，卻絕不是續簽的證據。
+    b. **觸發**：到期時刻落在 `0 < vu − now ≤ 900 秒` 且尚未熔斷 → `wind_down()`（重用
+       `killswitch.trip`，reason＝`agent_expiry`）。`unknown` 但 view 帶著上次成功讀到的到期
+       時刻同樣觸發（D14：到期時刻是該位址的鏈上常數）；`unauthorized` 一律不觸發
+       （授權已不在鏈上＝已無法下單，平倉單只會被拒）。**寧可漏觸發也不可誤觸發**：
+       vu 為 None、單位不對（`in_flatten_window` 對秒級誤值回 False）、已過期，全部不動。
+
+    `wind_down` 拋例外不得讓 cycle() 中斷也不得無聲：沿 `LeaderWatch._wind_down`／
+    `CloseAllApplier.consume` 的既有作法——logger.exception ＋ critical，下一輪仍未熔斷就
+    再試（trip 已寫下 ARM 才失敗的情況下，下一輪走既有已熔斷路徑，殘留暴險由 trip 自己
+    的 critical 揭露）。本函式絕不 raise。
+    """
+    if agent_view is None:
+        return
+    try:
+        vu = agent_view.valid_until_ms
+        if (agent_view.status == "authorized" and vu is not None
+                and vu - now_ms > EXPIRY_FLATTEN_LEAD_S * 1000):
+            rearm_after_agent_renewal(state_root, notifier)
+        if (agent_view.status in ("authorized", "unknown")
+                and in_flatten_window(valid_until_ms=vu, now_ms=now_ms)
+                and not is_tripped(state_root)):
+            notifier.critical(
+                "killswitch",
+                f"**代理授權將在 {EXPIRY_FLATTEN_LEAD_S // 60} 分鐘內到期**（到期時刻 "
+                f"{datetime.fromtimestamp(vu / 1000, tz=timezone.utc).isoformat()}）——"
+                f"自動撤單、reduce-only 平掉全部部位並停止跟單；錢包主人續簽後會自動恢復",
+                dedup_key="agent_expiry_flatten")
+            wind_down()
+    except Exception as e:  # noqa: BLE001 —— 收尾失敗必須大聲，但不得炸掉 cycle
+        logger.exception("代理授權到期收尾失敗")
+        try:
+            notifier.critical(
+                "killswitch",
+                f"**代理授權到期自動平倉失敗**（{e!r}）——部位可能仍在、kill switch 可能"
+                f"未鎖死，需**人工確認**；緊急全平：uv run python -m scripts.panic --yes",
+                dedup_key="agent_expiry_wind_down_failed")
+        except Exception:  # noqa: BLE001
+            logger.exception("代理授權到期收尾失敗的告警也送不出去")
 
 
 def make_heartbeat_publisher(*, account_id: str | None, state_root: Path,
@@ -792,6 +852,9 @@ def main(argv: list[str] | None = None) -> None:
     close_all_applier = make_close_all_applier(account_id=account_id, notifier=notifier)
     owner_close_wind_down = make_revocation_wind_down(
         adapter, ex, notifier, state_root, reason=REASON_OWNER_CLOSE)
+    # 代理授權到期前 15 分鐘自動平倉（plan 2026-12-24 U5／D13）：同一條收尾路徑，換 reason。
+    expiry_wind_down = make_revocation_wind_down(
+        adapter, ex, notifier, state_root, reason=REASON_AGENT_EXPIRY)
     # 第一級（暫停）：純讀檔閉包，見 make_pause_reader docstring。
     pause_reader = make_pause_reader(account_id=account_id, user_addr=user_addr)
     publish_hb = make_heartbeat_publisher(account_id=account_id,
@@ -818,6 +881,12 @@ def main(argv: list[str] | None = None) -> None:
             agent_view = agent_watch.tick(force=agent_force[0]) if agent_watch else None
             agent_force[0] = False
             hb["agent"] = agent_watch.snapshot() if agent_watch else None
+            # ⭐ U5：到期前 15 分鐘平倉停跟／續簽後解鎖。**不 return**：下面 `run_cycle`
+            # 開頭的 `is_tripped` 短路會自然接手（與 owner_close 同一個設計理由）。
+            if agent_watch is not None and copy_settings.agent_expiry_flatten:
+                handle_agent_expiry(agent_view, state_root=state_root, notifier=notifier,
+                                    wind_down=expiry_wind_down,
+                                    now_ms=int(_now_s() * 1000))
             res = watch.refresh()
             if res is None:
                 # leader 已被撤銷、收尾已執行（或已大聲失敗）→ 本輪起零交易動作。

@@ -172,6 +172,14 @@ REASON_LEADER_REVOKED = "leader_revoked"      # 治理動作（平台撤銷 lead
 # （那支簽章的域與這裡完全不同，見 filet/close_all.py）。恢復只能是人工
 # re-arm（見 deploy/RUNBOOK.md 新增節）。
 REASON_OWNER_CLOSE = "owner_close"
+# ⭐ 2026-12-24（plan 2026-12-24-agent-expiry-renewal，U5／D13）：代理授權到期前
+# 15 分鐘引擎自動平倉停跟。授權過期後引擎無法下單，既有部位就沒人管；所以在最後
+# 15 分鐘先走既有的 trip（撤單→reduce-only 全平→鎖死）。
+# 恢復語意（刻意與上面三種都不同）：**不進** `_AUTO_REARM_REASONS`／`_MANUAL_REARM_REASONS`
+# ——冷靜期過了不解鎖（授權仍然是快到期的那一把，解了只會立刻再平倉或在到期後無人管理）、
+# 客戶的「立即恢復跟單」也不解鎖（那顆按鈕解不了授權問題）。唯一的解法是續簽，
+# 由 `rearm_after_agent_renewal` 在引擎親眼看到鏈上新的、遠期的授權之後刪鎖。
+REASON_AGENT_EXPIRY = "agent_expiry"
 
 # 冷靜期屆滿可**自動**恢復的原因。
 # ⚠️ 2026-09-29 使用者裁決（推翻 2026-07-30 審查 F2）：`total_drawdown` 也進本清單。
@@ -634,6 +642,45 @@ def manual_rearm(root: Path, notifier: Notifier, *,
               if rebased else ""))
     notifier.critical("killswitch", msg)
     _append_alert(root, msg)
+    return True
+
+
+def rearm_after_agent_renewal(root: Path, notifier: Notifier) -> bool:
+    """代理授權已續簽 → 解除 `agent_expiry` 的鎖（刪 ARM 檔）。回傳是否真的解除了。
+
+    ⭐ 這是 `REASON_AGENT_EXPIRY` 唯一的解鎖路徑（plan 2026-12-24 D15）。**只動 reason 是
+    `agent_expiry` 的鎖**：任何其他原因（回撤、成本熔斷、leader 撤銷、owner_close、
+    營運端緊急停機＝空字串）的鎖一律原封不動，不論呼叫端認為授權多健康。
+
+    「授權確實已續簽」的證據由呼叫端負責（`scripts/run_copytrade.cycle`：本輪鏈上判定為
+    authorized 且到期時刻不在平倉視窗內）；本函式只負責 ARM 檔那一側——與 `manual_rearm`
+    同一個分工，刪檔只在本模組做。刪檔方式與 `auto_rearm_if_cooled_down`／`manual_rearm`
+    相同（`arm_path.unlink()`）。不清任何高水位：這顆鎖與回撤無關。
+
+    **不會解除的情形（fail-closed，一律回 False 且不動任何檔）**：
+    - ARM 檔不存在（最常見的正常狀態，不告警）。
+    - payload 讀不到／`tripped_at` 解析不出來：判不出這顆鎖是什麼，不解。
+    - `reason` 不是 `agent_expiry`（含非字串、缺欄位）。
+    - 刪檔失敗（OSError）：維持鎖定並 critical——鎖不掉就不該宣稱已解除。
+    """
+    arm_path = root / ARM_FILE_RELPATH
+    if not arm_path.exists():
+        return False
+    parsed = _read_arm_payload(arm_path)
+    if parsed is None:
+        return False
+    _, reason, _, _ = parsed
+    if not (isinstance(reason, str) and reason == REASON_AGENT_EXPIRY):
+        return False
+    try:
+        arm_path.unlink()
+    except OSError as e:
+        notifier.critical("killswitch",
+                          f"代理授權已續簽但 ARM 檔刪除失敗 {arm_path}: {e!r}"
+                          f"——維持鎖定，需人工處理", dedup_key="agent_renewal_unlink_failed")
+        _append_alert(root, f"代理授權續簽後解鎖失敗（刪檔）: {e!r}")
+        return False
+    notifier.info("killswitch", "代理授權已更新，解除到期鎖定、恢復跟單")
     return True
 
 
