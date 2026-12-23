@@ -245,6 +245,26 @@ describe("AgentAuthRow — 一鍵重新授權", () => {
     expect(screen.queryByText(c.renewDone)).toBeNull();
   });
 
+  it("confirm 回 502（非 not_yet_onchain）→ 不重試，直接顯示確認中提示", async () => {
+    postAgentRenewalConfirm.mockRejectedValue(new ApiError("upstream", "bad gateway", 502, "bad gateway"));
+    renderRow(EXPIRED);
+    await click();
+    expect(await screen.findByText(c.renewConfirming)).toBeInTheDocument();
+    expect(postAgentRenewalConfirm).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(c.renewDone)).toBeNull();
+    expect(calls.at(-1)).toBe("invalidate");
+  });
+
+  it("confirm 回 409 但代碼不是 not_yet_onchain（no_agent）→ 不重試", async () => {
+    postAgentRenewalConfirm.mockRejectedValue(
+      new ApiError("client", "no agent", 409, "no agent", undefined, "no_agent"),
+    );
+    renderRow(EXPIRED);
+    await click();
+    expect(await screen.findByText(c.renewConfirming)).toBeInTheDocument();
+    expect(postAgentRenewalConfirm).toHaveBeenCalledTimes(1);
+  });
+
   it("confirm 回 200 但 known=false → 不顯示續簽成功，顯示確認中提示", async () => {
     postAgentRenewalConfirm.mockResolvedValue({
       known: false, authorized: null, valid_until: null, days_left: null, renewable: false,
