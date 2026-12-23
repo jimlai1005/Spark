@@ -1,0 +1,457 @@
+# 代理授權到期：180 天、到期監控、儀表板一鍵續簽 Implementation Plan
+
+> **For agentic workers:** 逐 task 由主線程派工（`builder`／`reviewer`），只讀本檔；plan 沒涵蓋的決策先回報主線程，不得自行決定。
+> 狀態（2026-12-24）：**使用者已確認、同意派工**（原話「其他沒問題了，可以派工」；同時追加 U5、U6）。分支 `feat/agent-expiry-renewal`。進度見檔尾 §9。
+
+**Goal:** Hyperliquid 代理授權到期不再無聲斷跟單：新授權一律 180 天、引擎會發現並告警、到期前 15 分鐘自動平倉停跟（不留無人管理的部位）、儀表板「策略狀態」顯示到期日並可一鍵續簽（續簽不中斷跟單、不重啟引擎）。
+
+**Architecture:** 續簽＝換一把新代理金鑰、用鏈上同名取代舊的（HL 不接受同一把位址提前續簽，見 §1）。金鑰服務新增「預備金鑰／轉正」；引擎每輪以鏈上 `extraAgents` 為唯一真相，在「使用中／正式檔／預備檔」三把候選中換用有授權的那一把（進程內換簽章者，不重啟）。API 以同一個純函式模組解讀 `extraAgents`，供儀表板顯示與轉正判定。
+
+**Tech Stack:** Python 3.11、uv、pytest（全離線，autouse socket-ban）、hyperliquid-python-sdk、FastAPI、Next.js＋vitest。
+
+---
+
+## 1. 背景與證據
+
+事故：`0x438B…dce9`（unit `f438b3…`）的 filet 代理授權約 2026-12-21 03:19 UTC 到期，引擎照常運轉、心跳 `last_cycle: ok`、告警 0，12-23 08:01 UTC leader 開 SOL 多單沒被鏡射；使用者自己發現。12-23 18:53 UTC 使用者到 HL 官網重簽後 7 秒恢復。
+
+實測事實（以下每一條都是真實回應，不是文件推論）：
+
+| # | 事實 | 來源 |
+|---|---|---|
+| E1 | 具名代理不帶 `valid_until` → 效期**恰好 90 天** | 測試網探針：`extraAgents` 回 `days_left=90.0`；主網 `0x6b3e7…` 09-28 14:45 授權、`validUntil`=12-27 14:45:09 UTC |
+| E2 | `agentName="<名> valid_until <epoch ms>"` 可設到期；鏈上 `name` 只留 `<名>` | 主網 12-23 使用者簽的 `'Filet valid_until 1813604030960'` → `extraAgents` 回 `{'name':'Filet','address':'0x8497…','validUntil':1813604030960}` |
+| E3 | `valid_until` 超過現在＋180 天 → 被拒，錯誤字串是誤導性的 `Agent valid_until already expired.` | 測試網探針 P4 |
+| E4 | **授權仍有效時，重簽同一把位址（同名或異名）→ 被拒 `Extra agent already used.`** | 測試網探針 P2、P3 |
+| E5 | 新位址＋同名 → 接受；舊位址立刻失效；`extraAgents` 只剩新的 | 測試網探針 P5 |
+| E6 | 被取代的舊代理送單，錯誤字串有兩種：`Must deposit before performing actions. User: 0x…`（剛被取代時）與 `User or API Wallet 0x… does not exist.` | 測試網探針 P5、P6 |
+| E7 | 取代後立刻再取代一次 → 被拒 `User has pending agent removal`（持續多久未量） | 測試網探針二 [4] |
+| E8 | 掛單不受代理取代影響（掛單屬於帳戶，不屬於代理） | 測試網探針二 [3] |
+| E9 | 到期後重簽同一把位址 → 接受 | 主網 12-23 `0x8497…` |
+| E10 | 到期的代理不再出現在 `extraAgents`（查不到到期日） | 主網 12-23 到期後查詢回空清單 |
+| E11 | `extraAgents` 回應欄位名 `name`／`address`／`validUntil`（ms） | E1、E2 的真實回應 |
+| E12 | 先以 `approveAgent(agentAddress=0x000…000, agentName=<名>)` 移除、8 秒後重簽**同一把位址**（新名、新 `valid_until`）→ 接受。即「兩次簽章、同一把金鑰」也是可行的續簽路徑；本 plan 不採用（兩次簽章之間若中斷，follower 會落在無授權狀態），僅記錄。 | 主網 12-23 19:24:36／19:24:44 UTC，`0x438B…` 使用者在 HL 官網把 `Filet` 改回 `filet`；現況 `filet`／`0x8497…`／到期 2027-06-21 19:24:40 UTC |
+
+探針腳本（測試網專用、不印金鑰）在 session scratchpad，T8 會把它轉成 repo 內的整合測試。
+
+## 2. 使用者裁決（2026-12-24）
+
+| # | 裁決 |
+|---|---|
+| U1 | 續簽機制＝**換新金鑰續簽**（到期前隨時可續、不中斷）。 |
+| U2 | Telegram 告警：到期前 **14／7／3／1 天**各一次＋到期（授權不在鏈上）當下嚴重告警。 |
+| U3 | 儀表板「策略狀態」卡：**到期日常駐**；「重新授權」按鈕**剩 ≤30 天或已到期才出現**。不放紅框警示，只用數字變色（沿 2026-09-29 裁決）。 |
+| U4 | `0x6b3e7…c232c`（12-27 14:45 UTC 到期）不趕本功能，到期後由錢包主人到 HL 官網手動重簽。 |
+| U5 | **到期前 15 分鐘自動平掉所有倉位並停止跟單**，避免授權失效後留下無人管理的部位。 |
+| U6 | 儀表板「策略狀態」卡要記載 U5，但不佔版面：用 hover／點擊才展開的提示，不整句常駐。 |
+
+## 3. 主線程設計決定（實作不得更動；有疑義回報）
+
+| # | 決定 |
+|---|---|
+| D1 | 效期＝簽 payload 當下＋180 天−1 小時（E3 的安全邊際）。新用戶 onboarding 與續簽同一個函式產生。 |
+| D2 | 續簽**一律換新位址**（含已到期的情況），不走「同位址重簽」——單一路徑，且避開 E4。onboarding 精靈的既有卡片（未授權時同位址簽）維持原行為，只多帶 `valid_until`（E9 證實可行）。 |
+| D3 | 續簽用的名字＝**鏈上目前登記在我方代理位址上的 `name`**（例：`0x438B…` 是 `Filet`）；查不到（已到期）才用 `cfg.agent_name`。理由：同名才會取代舊的（E5），否則舊金鑰會多活到它自己的到期日。 |
+| D4 | **鏈上 `extraAgents` 是授權的唯一真相**。引擎與 API 都用 `spark/agent_authz.py` 的同一個解析函式（工程原則 1）。 |
+| D5 | **讀不到 ≠ 未授權**：`extraAgents` 讀取失敗一律是 `unknown`，沿用上一次已知狀態，不告警「已到期」、不顯示「已到期」、不換金鑰。 |
+| D6 | 引擎在「未授權」狀態下 **`run_cycle` 行為不變**（照跑，寫入被交易所拒絕——這是 12-21～12-23 的既有行為，已知無副作用）；本 plan 只加偵測、告警、心跳與換金鑰。理由：跳過 `run_cycle` 會造成權益樣本缺口，恢復後對回撤熔斷的影響未驗證，不在本次引入。 |
+| D7 | 引擎換金鑰在**進程內**完成（換 SDK `Exchange.wallet` 與 `ActionExecutor._signer`），不重啟——重啟第一輪會重算倍率。 |
+| D8 | 引擎候選金鑰三把：使用中（記憶體）、正式檔 `agent.key`、預備檔 `agent.next.key`。使用中有授權就不動；否則依序試正式檔、預備檔，哪把在 `extraAgents` 裡就換哪把；都不在＝未授權。涵蓋「API 先轉正、引擎後發現」的競態。 |
+| D9 | 轉正（預備檔→正式檔）由 API 在**親自查到預備位址已在鏈上**之後才呼叫金鑰服務；轉正全程 `agent.key` 永遠存在（先硬連結舊檔為 `agent.key.retired-<epoch>`，再 `os.replace`）。舊檔保留不自動刪。 |
+| D10 | 引擎查 `extraAgents` 的時機：啟動第一輪；每 600 秒；金鑰檔簽名（`agent.key`／`agent.next.key` 的 inode＋mtime）變了；預備檔 mtime 在 1800 秒內則每輪；本地時鐘已過已知到期時刻；上一輪有寫入被拒且錯誤字串含 E6 兩種片語之一。 |
+| D11 | 儀表板四態 `state` 不加第五態（後端註明四態封閉）；另加 `status.agent` 區塊，前端在 `agent.authorized === false` 且 `state` 為 `following` 或 `halted` 時把標籤顯示為「授權已到期」（U5 上線後，到期時 `state` 通常已是 `halted`）。 |
+| D12 | 儀表板的到期資訊由 **API 即時查鏈上**（每帳號 300 秒行程內快取，續簽確認時清除），不讀心跳；心跳的 `agent` 區塊只給 `/api/ops/health` 與除錯用。 |
+| D13 | U5 的平倉**重用 `killswitch.trip`**（`make_revocation_wind_down` 換 `reason`），不新造平倉邏輯——trip 的順序（先寫鎖→撤單→reduce-only 全平→覆寫鎖→告警）是既有紅線。新 reason 常數 `REASON_AGENT_EXPIRY = "agent_expiry"`，**不進** `_AUTO_REARM_REASONS`／`_MANUAL_REARM_REASONS`（冷靜期到了不解鎖、客戶的「立即恢復」也不解鎖——唯一的解法是續簽）。 |
+| D14 | 觸發條件：使用中代理的已知到期時刻 `vu` 滿足 `0 < vu − now ≤ 900 秒`，且尚未熔斷。觸發前**先強制重查一次鏈上**：若換到新金鑰或到期日已延後 → 不平倉；若重查失敗（unknown）→ **照上一次成功讀到的 `vu` 執行**（到期時刻是該位址的鏈上常數，只會被「換新位址」取代，而那種情況下舊金鑰的平倉會被交易所拒絕、不造成傷害）。`vu − now ≤ 0`（已過期）不觸發——已無法下單。沒有倉位也照樣寫鎖：最後 15 分鐘不得再開新倉。 |
+| D15 | 解鎖條件：鎖的 reason 是 `agent_expiry`，且本輪授權判定為 `authorized`、`vu − now > 900 秒`（即已續簽）→ 自動刪鎖、`notifier.info`，下一輪起照常跟單（會依 leader 現況重新建倉）。不清任何高水位（與回撤無關）。 |
+| D16 | U5 有 env 關閉開關 `COPY_AGENT_EXPIRY_FLATTEN`（缺省＝開；設 `false` 關，沿 `COPY_MIRROR_TRIGGERS` 的寫法）。理由：這是新增的自動平倉，出問題時要能不重新部署就關掉。 |
+
+## 4. 不做（範圍外，請勿順手改）
+
+- 不改 `run_cycle`、`orders.py`、`positions.py`、成本熔斷的任何交易邏輯（D6）。kill switch 只做 Task 5A 列出的三件事（新 reason 常數、解鎖函式、觸發接線），**不得更動 `trip` 的步驟順序與既有 rearm 邏輯**。
+- 不做「所有被拒訂單都告警」（scout 確認被拒單目前只進 `ActionRecord`）——另案；本 plan 只認 E6 兩種片語當加速觸發。
+- 不給客戶發通知（email 等）；Telegram 是營運者通道。
+- 不改 `/api/onboard/status` 的欄位與 `agent_approved` 語意；不改 settings 頁。
+- 不自動刪 `agent.key.retired-*`；不做金鑰定期輪替。
+- 不碰 `/Users/jim/projects/hl-copytrader`；不讀、不印任何 `.env*`；私鑰不得出現在 log／repr／例外訊息／回應／心跳。
+- 不部署。部署是 T10 之後使用者另行同意的事。
+
+## 5. 檔案結構
+
+| 檔案 | 動作 | 責任 |
+|---|---|---|
+| `src/spark/agent_authz.py` | 新增 | 純函式：解析 `extraAgents`、效期計算、帶到期的名字、剩餘天數。引擎與 API 共用。 |
+| `src/spark/exchange/base.py`、`hyperliquid.py`、`fakes.py` | 修改 | `query_agents`、`rebind_agent_signer`；`query_agent_addresses` 改為委派。 |
+| `src/spark/publicapi/hl.py` | 修改 | `agents()`；`agent_addresses()` 改為委派。 |
+| `src/spark/publicapi/approvals.py` | 修改 | `build_approve_agent` 的 `agent_name` 由呼叫端傳入已帶到期的字串（函式本身不變），新增測試釘住格式。 |
+| `src/spark/keystore/envfile.py` | 修改 | 預備檔讀寫、轉正、金鑰檔簽名。 |
+| `src/spark/keysvc/protocol.py`、`server.py`、`client.py` | 修改 | 新操作 `stage`／`staged_address`／`promote`。 |
+| `src/spark/copytrade/agent_watch.py` | 新增 | 引擎的授權監看：純判定函式＋`AgentWatch`（依賴全注入）。 |
+| `src/spark/copytrade/executor.py` | 修改 | `ActionExecutor.rebind_signer`。 |
+| `src/spark/filet/engine_health.py` | 修改 | 心跳加 `agent` 頂層欄位。 |
+| `scripts/run_copytrade.py` | 修改 | 建 `AgentWatch`、每輪 `tick`、心跳結果覆寫。 |
+| `src/spark/publicapi/app.py` | 修改 | 續簽兩個端點、儀表板 `status.agent`、轉正與 DB 自癒、onboarding payload 帶到期。 |
+| `web/src/lib/api.ts`、`copy.ts` | 修改 | 型別、兩個呼叫、雙語文案。 |
+| `web/src/lib/useSignTypedData.ts` | 新增 | 從 `StepSign.tsx` 抽出的 `eth_signTypedData_v4` 包裝。 |
+| `web/src/components/dashboard/AgentAuthRow.tsx` | 新增 | 到期日列＋續簽按鈕與流程。 |
+| `web/src/components/dashboard/InfoHint.tsx` | 新增 | hover／focus／點擊才展開的說明提示（U6）。 |
+| `src/spark/copytrade/killswitch.py`、`config.py` | 修改 | `agent_expiry` reason、續簽後解鎖、`COPY_AGENT_EXPIRY_FLATTEN`（Task 5A）。 |
+| `web/src/components/dashboard/StatusCard.tsx`、`web/src/components/wizard/StepSign.tsx` | 修改 | 掛入新列與標籤覆寫；改用抽出的 hook。 |
+| `tests/integration/test_agent_rotation_testnet.py` | 新增 | 測試網端到端（`integration` 標記，預設跳過）。 |
+| `deploy/RUNBOOK.md`、`docs/architecture.md` | 修改 | 部署順序、手動救援、名詞。 |
+
+## 6. Tasks
+
+共同規則：TDD（先寫失敗測試）；每個 task 結束跑該 task 的驗收指令＋`uv run ruff check src tests scripts`，全綠才 commit（`feat:`／`test:`／`docs:` 一行）；內部一律 Decimal（本 plan 幾乎不涉及金額）；回報格式見檔尾。
+
+### Task 1 `@inline`：`agent_authz.py` 與兩個讀取端
+
+**Files:** Create `src/spark/agent_authz.py`、`tests/test_agent_authz.py`；Modify `src/spark/exchange/base.py`（`query_agent_addresses` 在 :187 附近）、`src/spark/exchange/hyperliquid.py:116-121`、`src/spark/exchange/fakes.py:91`、`src/spark/publicapi/hl.py:450-453`、`tests/publicapi_helpers.py:193`。
+
+`src/spark/agent_authz.py` 的公開介面（照抄簽名）：
+
+```python
+DAY_MS = 86_400_000
+AGENT_VALIDITY_MS = 180 * DAY_MS
+AGENT_VALIDITY_MARGIN_MS = 3_600_000
+ALERT_THRESHOLDS_DAYS = (14, 7, 3, 1)
+RENEW_BUTTON_DAYS = 30
+
+@dataclass(frozen=True)
+class AgentApproval:
+    address: str               # 小寫
+    name: str                  # 鏈上登記名（不含 valid_until 後綴）；缺漏為 ""
+    valid_until_ms: int | None
+
+def parse_extra_agents(raw: object) -> list[AgentApproval]: ...
+def find_agent(agents: list[AgentApproval], address: str) -> AgentApproval | None: ...
+def approval_valid_until_ms(now_ms: int) -> int: ...          # now + 180d − 1h
+def agent_name_with_expiry(name: str, valid_until_ms: int) -> str: ...   # f"{name} valid_until {ms}"
+def days_left(valid_until_ms: int, now_ms: int) -> int: ...   # floor；已過期回負數
+```
+
+規則：`parse_extra_agents` 對非 list 輸入 `raise ValueError`（不得回空清單——空清單的意思是「沒有任何授權」）；list 內缺 `address` 的元素略過；`validUntil` 不是 int 時 `valid_until_ms=None`；`bool` 不算 int。`find_agent` 兩側都轉小寫比對。
+
+讀取端：
+- `ExchangeAdapter.query_agents(self, user: str) -> list[AgentApproval]`（Protocol＋`HyperliquidAdapter`＋fake）。`HyperliquidAdapter.query_agent_addresses` 改成 `[a.address for a in self.query_agents(user)]`。fake 以既有的位址清單組出 `AgentApproval`，並新增可設定 `valid_until_ms` 與 `name` 的欄位。
+- `HLGateway.agents(self, user: str) -> list[AgentApproval]`；`agent_addresses` 同樣改為委派。`tests/publicapi_helpers.py` 的 fake 同步。
+
+測試（`tests/test_agent_authz.py`，至少）：E2 的真實回應 `[{"name":"Filet","address":"0x8497c37334049b35166dba9d876c0efc6ae42a67","validUntil":1813604030960}]` 解析結果；空 list → `[]`；`None`／dict → `ValueError`；`approval_valid_until_ms(0) == 180*DAY_MS - 3_600_000`；`agent_name_with_expiry("filet", 1813604030960) == "filet valid_until 1813604030960"`；`days_left` 在剛好整數天、差 1ms、已過期三個邊界；`find_agent` 大小寫。
+
+**驗收：** `uv run pytest tests/test_agent_authz.py tests/test_publicapi_hl.py tests/test_hyperliquid_adapter.py tests/test_base_types.py tests/test_onboarding.py -q` 全綠；`rg -n '"extraAgents"' src` 只剩 `hyperliquid.py` 與 `publicapi/hl.py` 各一處，且兩處都把回應交給 `parse_extra_agents`。
+
+### Task 2 `@inline`：授權 payload 帶 180 天到期（onboarding）
+
+**Files:** Modify `src/spark/publicapi/app.py:5143-5158`（`payload_approve_agent`）；Test `tests/test_api_payload.py`、`tests/test_publicapi_approvals.py`。
+
+`payload_approve_agent` 改成：`agent_name=agent_name_with_expiry(cfg.agent_name, approval_valid_until_ms(int(now_fn() * 1000)))`（`now_fn` 是 `create_app` 既有的注入時鐘，`app.py:1395`）。回應多一個鍵 `"valid_until": <ISO8601 UTC 字串>`。`build_approve_agent` 簽名不變。
+
+測試：以固定 `now_fn` 斷言 typed data 的 `message.agentName` 逐字等於 `"filet valid_until <預期 ms>"`；`tests/test_publicapi_approvals.py` 新增一個簽章往返測試，名字帶 `valid_until` 後綴時 recover 仍等於簽章者（釘住 SDK sign types 對含空白的字串無特例）。既有釘 `agentName == "filet"` 的斷言（`tests/test_api_payload.py:38` 附近）改為新格式；`cfg.agent_name == "filet"`（`tests/test_publicapi_config.py:59`）不動。前端 `web/src/lib/hl.test.ts:42` 的 `agentName: "filet"` 是 fixture，不需改。
+
+**驗收：** `uv run pytest tests/test_api_payload.py tests/test_publicapi_approvals.py -q` 全綠。
+
+### Task 3 `@inline`：金鑰庫與金鑰服務的預備金鑰／轉正
+
+**Files:** Modify `src/spark/keystore/envfile.py`、`src/spark/keysvc/protocol.py`、`server.py`、`client.py`；Test 沿既有 keystore／keysvc 測試檔（先 `rg -l "EnvFileKeyStore|handle_generate" tests` 找到）。
+
+`EnvFileKeyStore` 新增（預備檔路徑 `<root>/<account_id>/agent.next.key`，權限與既有 `agent.key` 相同：目錄 700、檔 600、讀取時同樣檢查權限）：
+
+```python
+def stage_agent_key(self, account_id: str, private_key: str) -> None      # O_EXCL，存在即 FileExistsError
+def get_staged_agent_signer(self, account_id: str)                         # 無檔回 None；權限不安全照既有方式 raise
+def touch_staged(self, account_id: str) -> None                            # os.utime；無檔 raise KeyError
+def promote_staged(self, account_id: str, now_s: float) -> None            # 無預備檔 raise KeyError
+def key_files_signature(self, account_id: str) -> tuple                    # ((ino, mtime_ns)|None, (ino, mtime_ns)|None)
+def staged_mtime_s(self, account_id: str) -> float | None
+```
+
+`promote_staged` 的步驟順序是規格的一部分（D9）：若 `agent.key` 存在 → `os.link(agent.key, agent.key.retired-<int(now_s)>)`；然後 `os.replace(agent.next.key, agent.key)`。任何一步失敗都往外拋，且此時 `agent.key` 仍是舊檔。
+
+金鑰服務新增三個操作（協定仍是一行 JSON；`Response` 不加欄位）：
+
+| op | 行為 | 成功回應 | 失敗 code |
+|---|---|---|---|
+| `stage` | 無預備檔 → 生成並寫入；已有 → `touch_staged`。**不得**在已有預備檔時重生。 | `agent_address`＝預備位址 | `invalid`／`internal` |
+| `staged_address` | 唯讀 | `agent_address`＝預備位址 | `missing`（無預備檔）／`invalid`／`internal` |
+| `promote` | `promote_staged` | `agent_address`＝轉正後的正式位址 | `missing`／`invalid`／`internal` |
+
+`protocol.py` 新增 `StageRequest`／`StagedAddressRequest`／`PromoteRequest`（各只有 `account_id`），`encode_request`／`decode_request` 改用「型別↔op 字串」的對照表（五個 op），未知 op 仍 `ValueError`。`server.py` 的分派改查表，移除「不是 generate 就當 address」的 else。`client.py` 新增 `stage(account_id) -> str`、`staged_address(account_id) -> str | None`（`missing` 回 `None`，其餘錯誤拋 `KeysvcError`）、`promote(account_id) -> str`。
+
+測試（至少）：`stage` 兩次回同一位址且第二次 mtime 變新；`promote` 後 `get_agent_signer` 的位址＝原預備位址、預備檔不存在、`agent.key.retired-*` 存在且位址＝原正式位址；在 `os.replace` 被 monkeypatch 成拋例外時 `agent.key` 仍是舊金鑰；無預備檔 `promote` → `missing`；三個 handler 的回應與 `caplog` 全文不含私鑰 hex（沿既有 generate 測試的斷言寫法）；`decode_request` 對未知 op 拋錯；`account_id` 驗證（`validate_account_id`）對三個新 op 都生效。
+
+**驗收：** 該 task 涉及的測試檔全綠；`rg -n "else:\s*$" -A2 src/spark/keysvc/server.py` 不再有「預設當 address」的分支。
+
+### Task 4 `@inline`：`agent_watch.py`（引擎授權監看核心）
+
+**Files:** Create `src/spark/copytrade/agent_watch.py`、`tests/test_agent_watch.py`。本 task 不碰 `run_copytrade.py`。
+
+純函式（照抄簽名與規則）：
+
+```python
+CHECK_INTERVAL_S = 600
+STAGED_FAST_POLL_S = 1800
+UNAUTHORIZED_REALERT_S = 86_400
+UNKNOWN_WARN_AFTER = 6
+AGENT_REJECT_PHRASES = ("does not exist", "Must deposit before performing actions")   # E6
+
+@dataclass(frozen=True)
+class AgentView:
+    status: str                    # "authorized" | "unauthorized" | "unknown"
+    address: str | None            # 判定後應使用的代理位址（小寫）
+    valid_until_ms: int | None
+    switch_to: str | None          # None | "active_file" | "staged_file"
+
+def decide(*, agents: list[AgentApproval] | None, in_use: str,
+           active_file: str | None, staged_file: str | None) -> AgentView
+def due_alert(*, valid_until_ms: int, now_ms: int, sent: frozenset[int]) -> int | None
+def should_check(*, now_s: float, last_check_s: float | None, force: bool,
+                 signature_changed: bool, staged_mtime_s: float | None,
+                 known_valid_until_ms: int | None) -> bool
+def is_agent_rejection(error_text: str | None) -> bool
+def in_flatten_window(*, valid_until_ms: int | None, now_ms: int) -> bool   # D14：0 < vu − now <= EXPIRY_FLATTEN_LEAD_S*1000
+```
+
+另加常數 `EXPIRY_FLATTEN_LEAD_S = 900`。
+
+- `decide`：`agents is None` → `unknown`（`address=in_use`、不換）。`in_use` 在清單 → `authorized`、不換。否則 `active_file`（且 ≠ `in_use`）在清單 → `authorized`、`switch_to="active_file"`。否則 `staged_file` 在清單 → `authorized`、`switch_to="staged_file"`。否則 `unauthorized`（`address=in_use`、`valid_until_ms=None`）。
+- `due_alert`：回「剩餘毫秒 ≤ T×DAY_MS 且 T 不在 `sent`」的**最小** T；沒有回 `None`。呼叫端把所有 ≥ 該 T 的門檻一併記為已發（引擎在剩 2 天時啟動只發一則「3 天」，不補發 14、7）。已過期（剩餘 ≤ 0）回 `None`——那是 `unauthorized` 的事。
+- `should_check`：任一成立即 True——`last_check_s is None`；`force`；`signature_changed`；`staged_mtime_s` 不為 None 且 `now_s - staged_mtime_s <= STAGED_FAST_POLL_S`；`known_valid_until_ms` 不為 None 且 `now_s*1000 >= known_valid_until_ms - EXPIRY_FLATTEN_LEAD_S*1000`（進入平倉視窗後每輪都查）；`now_s - last_check_s >= CHECK_INTERVAL_S`。
+
+`AgentWatch`（依賴全注入，**`tick` 絕不 raise**）：
+
+```python
+class AgentWatch:
+    def __init__(self, *, user_address: str, in_use_address: str,
+                 query_agents: Callable[[], list[AgentApproval]],
+                 load_active: Callable[[], object | None],     # 回 signer（有 .address）或 None
+                 load_staged: Callable[[], object | None],
+                 key_signature: Callable[[], tuple],
+                 staged_mtime_s: Callable[[], float | None],
+                 rebind: Callable[[object], None],
+                 notifier: Notifier, state_path: Path,
+                 now_s: Callable[[], float] = time.time): ...
+    def tick(self, *, force: bool = False) -> AgentView: ...
+    def snapshot(self) -> dict: ...   # {"known", "status", "address", "valid_until_ms", "checked_at_s"}
+```
+
+`tick` 流程：`should_check` 為 False → 回上次的 view。否則呼叫 `query_agents`（例外 → `agents=None`）；只有在 `in_use` 不在清單時才呼叫 `load_active`／`load_staged`（例外視為 `None`，`logger.warning` 不帶路徑以外的細節）；`decide`；`switch_to` 不為 None → `rebind(signer)`、更新 `in_use`、`notifier.info("agent", …)`。`rebind` 拋例外 → 視為未換、`notifier.critical("agent", …, dedup_key="agent_rebind_failed")`。
+
+告警（狀態檔 `state_path`，JSON：`{"valid_until_ms": int|null, "sent": [int], "unauthorized_alerted_at_s": float|null, "unknown_streak": int}`；原子寫入；讀不到或格式壞 → 當成全新狀態，不 raise）：
+- `authorized`：`valid_until_ms` 與狀態檔不同 → 重置 `sent`。`due_alert` 有值 → `notifier.warn("agent", text, dedup_key=f"agent_expiring_{T}")`，文字含 `user_address`、到期時刻（UTC ISO）、剩餘天數、「請錢包主人到儀表板『策略狀態』按重新授權」。`unauthorized_alerted_at_s` 清為 null。
+- `unauthorized`：`unauthorized_alerted_at_s` 為 null 或距今 ≥ `UNAUTHORIZED_REALERT_S` → `notifier.critical("agent", text, dedup_key="agent_unauthorized")`，文字含 `user_address`、使用中的代理位址、「引擎無法下單，既有部位無人管理；請錢包主人到儀表板按重新授權」。
+- `unknown`：`unknown_streak += 1`；等於 `UNKNOWN_WARN_AFTER` 時 `notifier.warn("agent", …, dedup_key="agent_check_unknown")` 一次；其餘不告警，**view 沿用上一次已知的 status**（D5；從未成功過則為 `unknown`）。成功查到就把 streak 歸零。
+
+測試（`tests/test_agent_watch.py`，用 `RecordingNotifier` 與假時鐘；逐條列出的都要有）：
+1. `decide` 五種情形（含 `active_file == in_use` 不算可換）。
+2. `due_alert`：剩 20 天→None；13.9 天→14；剩 2 天且 `sent` 空→3；剩 2 天且 `sent={14,7,3}`→None；剩 0.5 天→1；已過期→None。
+3. `should_check` 六個觸發條件各一＋全不成立。
+4. `tick`：授權中→不呼叫 `load_*`、不 rebind。
+5. `tick`：使用中不在清單、預備在 → rebind 被以預備 signer 呼叫恰一次、之後 `in_use` 是新位址、再 tick 不重複 rebind。
+6. `tick`：使用中不在清單、預備檔已不存在、正式檔是新位址且在清單（D8 競態）→ rebind 正式檔 signer。
+7. `tick`：都不在 → `unauthorized`、critical 一則；600 秒後再 tick 不重發；86,400 秒後重發。
+8. `tick`：`query_agents` 拋例外 → 不告警、view 沿用上次；連續 6 次 → warn 一則。
+9. 14 天門檻只發一次（跨多次 tick）；`valid_until_ms` 改變後重新從 14 開始。
+10. 狀態檔損毀 → 不 raise、當全新。
+11. `rebind` 拋例外 → critical、`in_use` 不變。
+12. `is_agent_rejection`：E6 兩句真實字串為 True；`"Order must have minimum value of $10"`、`None` 為 False。
+13. `in_flatten_window`：剩 901 秒 False、900 秒 True、1 秒 True、0 秒 False、已過期 False、`None` False；**單位錯置防呆**：`valid_until_ms` 誤傳成秒（例 `1813605880`）→ False。
+14. 門檻告警文字（14／7／3／1 天）都含「到期前 15 分鐘會自動平倉並停止跟單」這句。
+
+**變異證據（judgment.md §2）：** 回報需附三個手動變異各自被哪個測試抓到——(a) `decide` 裡 `in_use in` 改成 `not in`；(b) `due_alert` 改回最大 T；(c) 拿掉 `rebind` 呼叫。
+
+**驗收：** `uv run pytest tests/test_agent_watch.py -q` 全綠；`rg -n "hyperliquid|requests|httpx|open\(" src/spark/copytrade/agent_watch.py` 除狀態檔讀寫外零命中（模組不得直接碰網路或金鑰檔）。
+
+### Task 5 `@inline`：引擎接線、換簽章者、心跳
+
+**Files:** Modify `scripts/run_copytrade.py`（signer 建構在 :704-712、`cycle()` 在 :753-845）、`src/spark/copytrade/executor.py:186`、`src/spark/exchange/hyperliquid.py`、`src/spark/exchange/base.py`、`src/spark/exchange/fakes.py`、`src/spark/filet/engine_health.py`（`HEARTBEAT_FIELDS` :91、`build_heartbeat` :164）、`src/spark/publicapi/ops.py`（`_apply_heartbeat` :396）；Test 沿既有 `run_copytrade`／`engine_health`／`ops` 測試檔。
+
+1. `HyperliquidAdapter.rebind_agent_signer(self, signer) -> None`：`self._exchange.wallet = signer`；`self._exchange is None`（shadow／dry）時 `raise RuntimeError`。Protocol 與 fake 同步（fake 記錄被 rebind 的 signer 位址）。先 `rg -n "\.wallet\b" .venv/lib/python3.11/site-packages/hyperliquid/exchange.py | head` 確認 SDK 每次簽章都讀 `self.wallet`（不是建構時快取到別處）；若有第二個持有者，回報主線程，不要自行解法。
+2. `ActionExecutor.rebind_signer(self, signer) -> None`：設 `self._signer`。
+3. `scripts/run_copytrade.py`：新增 `make_agent_watch(*, ks, account_id, user_addr, signer, adapter, ex, notifier, state_root) -> AgentWatch | None`。只在 `live` 且 keystore 是 `EnvFileKeyStore` 時建立（其餘回 `None`，行為與現在完全相同）。`rebind` 閉包依序呼叫 `adapter.rebind_agent_signer(s)`、`ex.rebind_signer(s)`。狀態檔 `state_root/"var"/"copytrade"/"agent_alerts.json"`。
+4. `cycle()`：在 `try:` 內第一行 `agent_view = agent_watch.tick(force=agent_force[0]) if agent_watch else None`，隨即把 `agent_force[0] = False`。`run_cycle` 回來後掃 `ex.records[start:]`，任一筆的 payload `error` 讓 `is_agent_rejection` 為 True → `agent_force[0] = True`（下一輪立即查）。**不改 `run_cycle` 的呼叫與否**（D6）。
+5. 心跳：`hb` 多帶 `agent` 快照（`agent_watch.snapshot()`，無 watch 時 `None`）。`run_cycle` 結束設完 `hb["result"]` 之後，若 `agent_view is not None and agent_view.status == "unauthorized"` → `hb["result"] = "agent_unauthorized"`、`hb["detail"] = "代理授權不在鏈上（已到期或被取代），寫入會被交易所拒絕"`。`tripped`／`revoked`／例外路徑不覆寫。
+6. `engine_health.py`：`HEARTBEAT_FIELDS` 尾端加 `"agent"`；`build_heartbeat` 與 `make_heartbeat_publisher` 的 `_publish` 多一個關鍵字參數 `agent: dict | None = None`，payload 形狀 `{"known": bool, "status": str|None, "address": str|None, "valid_until_ms": int|None, "checked_at_s": float|None}`（`None` 輸入 → `{"known": False, ...其餘 None}`）。`read_heartbeat` 不動（它不驗欄位集，舊心跳沒有 `agent` 鍵仍可讀）。
+7. `ops.py::_apply_heartbeat`：每列多帶 `agent_status`、`agent_valid_until_ms`（心跳無此欄位 → 兩者 `None`）。`app.py:697` 的 `_HEALTHY_CYCLE_RESULTS` 不動（`agent_unauthorized` 不在其中 ⇒ `signal_source_ok` 為 False，這是要的）。
+
+測試（至少）：
+- 以 fake adapter＋tmp keystore 跑 `cycle()`：使用中代理不在 fake 的 `extraAgents`、預備檔在 → 該輪之後 fake 記錄到的下單簽章者是預備位址（**斷言下單路徑真的被走到：`len(ex.records) > 0`**）。
+- 都不在 → `run_cycle` 仍被呼叫（計數器 = 1）、心跳 `last_cycle.result == "agent_unauthorized"`、`agent.status == "unauthorized"`。
+- 上一輪 record 帶 E6 字串 → 下一輪 `tick(force=True)`（以 spy 斷言）。
+- shadow／dry → `make_agent_watch` 回 `None`、心跳 `agent.known is False`。
+- `build_heartbeat` 的鍵集＝`HEARTBEAT_FIELDS`；心跳通過 `_reject_secret_material`（`agent` 區塊不含 FORBIDDEN_KEY_PARTS 的任何片段）。
+- 舊心跳（無 `agent` 鍵）經 `ops._apply_heartbeat` 不拋錯。
+
+**驗收：** `uv run pytest -q` 全套全綠（回報貼最後一行）；`rg -n "self\._signer\s*=" src/spark/copytrade/executor.py` 恰兩處（建構與 `rebind_signer`）。
+
+### Task 5A `@inline`：到期前 15 分鐘自動平倉停跟（U5）
+
+**Files:** Modify `src/spark/copytrade/killswitch.py`（reason 常數區 :165-187）、`src/spark/copytrade/config.py`（`_env_bool` 用法見 :281-290）、`scripts/run_copytrade.py`（`cycle()`；`make_revocation_wind_down` 在 :459-482）；Test 沿既有 killswitch／run_copytrade 測試檔，新增 `tests/test_agent_expiry_flatten.py`。前置：Task 4、Task 5 已完成。
+
+動手前先讀完 `killswitch.py` 的 `trip`（:716 起）、`auto_rearm_if_cooled_down`（:474 起）與手動 rearm（:568 附近），理解「鎖檔（ARM）」的寫入與刪除方式；**不得更動 `trip` 的步驟順序與既有兩條 rearm 路徑的行為**。
+
+1. `killswitch.py`：
+   - 新常數 `REASON_AGENT_EXPIRY = "agent_expiry"`，放在既有 reason 常數旁並寫明恢復語意（D13）。**不加進** `_AUTO_REARM_REASONS`／`_MANUAL_REARM_REASONS`。
+   - 新函式 `rearm_after_agent_renewal(root: Path, notifier: Notifier) -> bool`：鎖檔存在、可解析、`reason == REASON_AGENT_EXPIRY` → 以與既有 rearm **相同的刪鎖方式**刪除鎖檔、`notifier.info("killswitch", "代理授權已更新，解除到期鎖定、恢復跟單")`、回 True；其餘情形（無鎖、reason 不同、鎖檔內容壞掉、刪檔失敗）一律回 False 且不動任何檔（fail-closed；刪檔失敗另發 `critical`）。不清任何高水位。
+2. `config.py`：`CopySettings` 新增 `agent_expiry_flatten: bool = True`，env `COPY_AGENT_EXPIRY_FLATTEN`（寫法照 `mirror_triggers`：缺省＝開，`false` 關）。
+3. `run_copytrade.py`：
+   - `expiry_wind_down = make_revocation_wind_down(adapter, ex, notifier, state_root, reason=REASON_AGENT_EXPIRY)`（與 `owner_close_wind_down` 並列建立）。
+   - `cycle()` 內，緊接在 Task 5 的 `agent_view = agent_watch.tick(...)` 之後、`watch.refresh()` 之前，依序做兩件事（`agent_watch is None` 或 `copy_settings.agent_expiry_flatten` 為 False 時整段略過）：
+     a. **解鎖**：`agent_view.status == "authorized"` 且 `agent_view.valid_until_ms` 不為 None 且**不在**平倉視窗內 → 呼叫 `rearm_after_agent_renewal(state_root, notifier)`（它自己判斷鎖的 reason；不是 `agent_expiry` 就什麼都不做）。
+     b. **觸發**：`in_flatten_window(valid_until_ms=agent_view.valid_until_ms, now_ms=…)` 為 True 且 `not is_tripped(state_root)` → `expiry_wind_down()`。`status == "unknown"` 但 view 帶有上次成功讀到的 `valid_until_ms` 時同樣適用（D14）；`status == "unauthorized"` 不觸發。`expiry_wind_down()` 拋例外不得讓 `cycle()` 中斷後不留痕跡——沿 `close_all_applier`／`LeaderWatch.on_revoked` 既有的例外處理方式（先讀那兩處怎麼做，照做）。
+   - 觸發之後不 return：下面 `run_cycle` 開頭的 `is_tripped` 短路會自然接手（與 owner_close 同一個設計理由，見 `cycle()` 既有註解）；殘留部位的重試也走既有的已熔斷路徑。
+4. `AgentWatch.tick` 已因 Task 4 的 `should_check` 修改而在視窗內每輪重查（D14 的「觸發前先強制重查」由此滿足，不需另寫）。
+
+測試（`tests/test_agent_expiry_flatten.py`，fake adapter＋假時鐘；每一條都要斷言 fake 上實際記錄到的動作，不能只斷言函式被呼叫）：
+1. 剩 901 秒：不寫鎖、不平倉。
+2. 剩 900 秒、有一個倉位與兩張掛單：該輪之後鎖檔存在且 `reason == "agent_expiry"`、fake 記錄到兩筆撤單與一筆 reduce-only 平倉、`run_cycle` 走已熔斷路徑（`report.tripped` 為 True）。
+3. 剩 600 秒、無倉位無掛單：仍寫鎖（最後 15 分鐘不開新倉）。
+4. 已熔斷後的下一輪：不再重複呼叫 `expiry_wind_down`（計數器恆為 1）。
+5. 視窗內 `query_agents` 拋例外（unknown）但 view 帶著上次的到期時刻：仍觸發。
+6. 視窗內重查發現已換到新金鑰（預備檔已授權、到期在 180 天後）：不觸發；fake 記錄到的平倉數為 0。
+7. 已因 `agent_expiry` 上鎖，之後授權變成 180 天後到期：下一輪鎖檔被刪、`info` 一則、`run_cycle` 不再回 tripped。
+8. 鎖的 reason 是 `drawdown`（別的原因）而授權正常：`rearm_after_agent_renewal` 回 False、鎖檔原封不動（逐位元組比對）。
+9. `COPY_AGENT_EXPIRY_FLATTEN=false`：剩 600 秒也不觸發。
+10. `status == "unauthorized"`（已過期）：不觸發。
+11. `rearm_allowed_for("agent_expiry")` 與 `rearm_allowed_for("agent_expiry", manual=True)` 皆為 False；`auto_rearm_if_cooled_down` 對 `agent_expiry` 的鎖在冷靜期過後仍維持鎖定。
+
+**變異證據：** 回報需附三個手動變異各自被哪個測試抓到——(a) `in_flatten_window` 的上界改成 `<` 9000 秒；(b) 拿掉「不在視窗內才解鎖」的條件；(c) `rearm_after_agent_renewal` 不檢查 reason。
+
+**驗收：** `uv run pytest tests/test_agent_expiry_flatten.py -q` 與 `uv run pytest -q` 全套全綠；`git diff main -- src/spark/copytrade/killswitch.py` 中 `def trip` 函式本體零改動（回報貼 `git diff main --stat` 與該檔 diff 的 hunk 標頭）。
+
+### Task 6 `@inline`：API——續簽端點、儀表板 `status.agent`、轉正與自癒
+
+**Files:** Modify `src/spark/publicapi/app.py`（`_dashboard_status` :719-759、`me_dashboard` :4534-4611；新端點放在 `me_*` 群組）、`tests/publicapi_helpers.py`（keysvc fake 加三個方法）；Test 新增 `tests/test_api_agent_renewal.py`，並補既有 dashboard 測試。
+
+內部函式（`create_app` 閉包內）：
+
+```python
+def _agent_authz(address: str, account_id: str, *, fresh: bool = False) -> dict:
+    """回 {"known": bool, "authorized": bool|None, "valid_until": str|None,
+           "days_left": int|None, "renewable": bool}。300 秒行程內快取（鍵＝account_id）；fresh=True 略過並覆寫快取。"""
+```
+
+實作上拆成兩層：`_resolve_agent(account_id, agents: list[AgentApproval]) -> dict`（下列四步，吃一份已取得的清單）與包住它的 `_agent_authz`（負責呼叫 `hl.agents`、快取、D5）。續簽 payload 端點自己呼叫一次 `hl.agents`，把同一份清單同時交給 `_resolve_agent` 與 D3 的取名——不得為了取名再查第二次。
+
+解析順序（D4、D9；每一步都以同一次 `hl.agents(address)` 的結果判斷）：
+1. `store.get_agent_address(account_id)` 在清單 → authorized。
+2. 否則 `keysvc.address(account_id)` 在清單且 ≠ DB 值 → `store.set_agent_address`（DB 自癒；`logger.warning` 只帶位址）→ authorized。
+3. 否則 `keysvc.staged_address(account_id)` 不為 None 且在清單 → `keysvc.promote(account_id)` → `store.set_agent_address(新位址)` → authorized。
+4. 否則 `authorized=False`、`valid_until=None`、`days_left=None`。
+
+`hl.agents` 拋例外 → `{"known": False, "authorized": None, "valid_until": None, "days_left": None, "renewable": False}`，**不快取**、不讓整個 dashboard 502（D5）。keysvc 不可達（`KeysvcError`／`OSError`）在步驟 2、3 → 視同該步驟不成立並 `logger.error`，不拋。`renewable = known and (authorized is False or (days_left is not None and days_left <= RENEW_BUTTON_DAYS))`。DB 無 `agent_address`（未 onboarding）→ 回 `None`（整個區塊為 null）。
+
+端點：
+- `POST /api/me/agent/renewal/payload`（body＝既有 `ChainIdBody`，`Depends(_require_session)`）：DB 無 agent → 409 `{"code":"no_agent"}`；`chain_id <= 0` → 400。先 `_agent_authz(..., fresh=True)`（把已上鏈未轉正的預備金鑰先轉正）；`new_addr = normalize_address(keysvc.stage(account_id))`；名字＝`find_agent(agents, 目前 DB 位址).name`，為空或查不到用 `cfg.agent_name`（D3）；`vu = approval_valid_until_ms(now_ms)`；`build_approve_agent(agent_address=new_addr, agent_name=agent_name_with_expiry(name, vu), wallet_chain_id=body.chain_id, is_mainnet=cfg.is_mainnet)`。回 `{"typed_data", "agent_address": new_addr, "valid_until": ISO}`。`hl.agents` 失敗 → 502；keysvc 失敗 → 502「金鑰服務暫時不可用」（沿 `onboard_agent` 的寫法）。
+- `POST /api/me/agent/renewal/confirm`：`r = _agent_authz(..., fresh=True)`；若預備檔仍存在（`keysvc.staged_address` 不為 None）→ 409 `{"code":"not_yet_onchain"}`；否則回 `r`。
+- `me_dashboard`：`status` 區塊多一個鍵 `"agent"`＝`_agent_authz(address, account_id)`（`mine is None` → `None`）。`_dashboard_status` 加參數 `agent: dict | None` 並原樣放進回傳 dict；四態 `state` 邏輯不動（D11）。
+
+測試（`tests/test_api_agent_renewal.py`，用既有 `publicapi_helpers` 的 app 工廠與 fake）：
+1. payload：typed data 的 `agentAddress` ＝ fake keysvc 的預備位址、`agentName` ＝ `"Filet valid_until <ms>"`（fake `extraAgents` 把目前代理登記為 `Filet`）；目前代理不在清單 → 用 `"filet valid_until <ms>"`。
+2. payload 連按兩次 → 同一個 `agent_address`（`stage` 冪等）。
+3. confirm：預備位址尚未在清單 → 409 `not_yet_onchain`，keysvc `promote` 未被呼叫；在清單 → `promote` 恰一次、DB 位址更新、回應 `authorized True`、`days_left == 179`。
+4. 自癒：DB 是舊位址、keysvc 正式檔是新位址且在清單 → DB 被更新、`promote` 未被呼叫。
+5. dashboard：`status.agent` 五個鍵；`days_left` 30 → `renewable True`、31 → False；`hl.agents` 拋例外 → `known False`、HTTP 200、其餘區塊照常。
+6. 快取：300 秒內第二次 dashboard 不再呼叫 `hl.agents`；confirm 之後立刻查到新值。
+7. 別人的帳號：session A 無法對 B 的 account 觸發 stage（端點沒有 account 參數——斷言 fake keysvc 只收到 A 的 account_id）。
+8. 任何回應與 `caplog` 不含 fake 私鑰字串。
+
+**驗收：** `uv run pytest tests/test_api_agent_renewal.py -q` 與 `uv run pytest -q` 全綠。
+
+### Task 7 `@inline`：前端——到期日列與一鍵續簽
+
+**Files:** Create `web/src/lib/useSignTypedData.ts`、`web/src/components/dashboard/AgentAuthRow.tsx`、`AgentAuthRow.test.tsx`；Modify `web/src/lib/api.ts`（`DashboardStatus` :1444）、`web/src/lib/copy.ts`（ZH `dashboard.status` :1131 起；EN 對應 :2860 起）、`web/src/components/dashboard/StatusCard.tsx`、`web/src/components/wizard/StepSign.tsx:71-78`、樣式檔（`rg -n "dash-status-sub" web/src` 找到定義處）。
+
+1. `api.ts`：
+   ```ts
+   export interface DashboardAgentAuthz {
+     known: boolean; authorized: boolean | null;
+     valid_until: string | null; days_left: number | null; renewable: boolean;
+   }
+   // DashboardStatus 加：agent?: DashboardAgentAuthz | null;
+   export function postAgentRenewalPayload(chainId: number): Promise<{ typed_data: HlTypedData; agent_address: string; valid_until: string }>
+   export function postAgentRenewalConfirm(): Promise<DashboardAgentAuthz>
+   ```
+2. `useSignTypedData.ts`：把 `StepSign.tsx:71-78` 的 `signRaw`（raw `eth_signTypedData_v4`，typed data 原文不經 viem 重組）連同它取得 `client`／`address`／`chainId` 的方式抽成 hook，回 `{ signRaw, chainId, ready }`。`StepSign` 改用它，**行為不變**（`StepSign.test.tsx` 不改任何斷言就要全綠）。
+3. `AgentAuthRow`（props：`agent: DashboardAgentAuthz | null | undefined`、`loginAddress: string`）：
+   - `agent` 為 null／undefined → 不渲染。
+   - `known === false` → 標籤＋「—」，無按鈕。
+   - `authorized === true` → 「授權到期日 YYYY-MM-DD（剩 N 天）」。數字顏色：`days_left <= 3` → `data-level="danger"`；`<= 14` → `"warn"`；其餘 `"ok"`（顏色沿儀表板可用保證金數字既有的黃／紅色變數，不加外框、不加背景）。
+   - `authorized === false` → 值顯示「已到期」（`data-level="danger"`）。
+   - `renewable === true` 才渲染按鈕「重新授權」；`authorized === false` 時按鈕用主要樣式，其餘用次要樣式。`chainId` 缺失時 disabled。
+   - 點擊：`runApprovalFlow({ fetchPayload: () => postAgentRenewalPayload(chainId).then(r => r.typed_data), signTypedData: signRaw, recover: recoverSigner, submit: submitToHl }, { expectedSigner: loginAddress })`（`recoverSigner`／`submitToHl` 沿 `StepSign` 既有的 import）。`ok` → 呼叫 `postAgentRenewalConfirm()`，遇 409 每 2 秒重試、最多 5 次 → `queryClient.invalidateQueries({ queryKey: ["me-dashboard"] })`。各種失敗結果的文案沿用精靈簽署卡既有的對照（先讀 `SignCard` 怎麼把 `ApprovalResult.kind` 對成文案，重用同一組 copy key，不新造）；confirm 五次仍 409 → 顯示中性提示「已送出，鏈上確認中，稍後會自動更新」。
+4. `StatusCard`：在標題區與護欄區之間掛 `<AgentAuthRow agent={status?.agent} loginAddress={…}/>`（`loginAddress` 來源沿 `dashboard/page.tsx` 既有的登入位址；必要時由 page 傳入新 prop）。標籤覆寫：`status?.agent?.authorized === false && (state === "following" || state === "halted")` → 文字用 `c.stateAuthExpired`、`data-state="auth-expired"`（樣式用既有 `paused` 的中性色，不用紅）。
+5. **U6 說明提示**：`AgentAuthRow` 的標籤旁放一個小型資訊圖示按鈕（`<button type="button" aria-describedby=…>`，圖示用純文字 `ⓘ` 或既有圖示寫法，不引入新套件）；滑鼠移入、鍵盤 focus、或點擊（觸控裝置）時顯示一段浮動說明，移出／失焦／再點一次／按 Esc 收起。說明文字＝`c.authExpiryHint`。平常不佔版面（不顯示時不得撐開列高）。repo 內沒有現成的 tooltip 元件（已 grep 確認），在 `web/src/components/dashboard/InfoHint.tsx` 新建一個最小元件（props：`text: string`、`label: string`（aria-label）），樣式放在儀表板既有樣式檔。`known === false` 與已到期時同樣顯示這個圖示。
+6. `copy.ts`（ZH／EN 結構對稱，元件一律經 `useCopy()`）：`dashboard.status` 新增 `authExpiryLabel`「授權到期日」／"Authorization expires"、`authDaysLeftPrefix`「（剩 」、`authDaysLeftSuffix`「 天）」、`authExpired`「已到期」／"Expired"、`authUnknown`「—」、`renewBtn`「重新授權」／"Renew authorization"、`renewBusy`「簽署中…」、`renewConfirming`「已送出，鏈上確認中，稍後會自動更新」、`renewDone`「已更新授權」、`stateAuthExpired`「授權已到期」／"Authorization expired"、`authExpiryHintLabel`「授權到期說明」／"About authorization expiry"、`authExpiryHint`「授權每次最長 180 天。到期前 15 分鐘，系統會自動平掉所有倉位並停止跟單，避免授權失效後部位無人管理；重新授權後會自動恢復跟單。」／"Authorization lasts up to 180 days. Fifteen minutes before it expires, all positions are closed and copying stops, so nothing is left unmanaged once the authorization lapses. Copying resumes automatically after you renew."。文案不得出現「請儘速」「嚴重」「立即」等急迫用語。
+
+測試（vitest）：`AgentAuthRow.test.tsx`——null 不渲染；`days_left` 180／14／3 的 `data-level`；`renewable false` 無按鈕、`true` 有按鈕；已到期顯示與主要樣式；資訊圖示預設不顯示說明、hover／focus／點擊後顯示 `authExpiryHint`、Esc 收起；點擊成功路徑呼叫順序（payload → sign → submit → confirm → invalidate）；confirm 409 兩次後成功；錢包拒簽不呼叫 confirm。`StatusCard` 既有測試補一條標籤覆寫。copy 對稱測試（既有）要綠。
+
+**驗收：** `export PATH="/Users/jim/.nvm/versions/node/v24.18.0/bin:$PATH" && cd web && npm test && npm run typecheck` 全綠；`rg -n "[\u4e00-\u9fff]" web/src/components/dashboard/AgentAuthRow.tsx web/src/components/dashboard/InfoHint.tsx` 除註解外零命中。
+
+### Task 8 `@inline`：測試網端到端
+
+**Files:** Create `tests/integration/test_agent_rotation_testnet.py`（`@pytest.mark.integration`，預設跳過；只用 `tests/integration/harness.py` 既有的 `new_wallet`／`faucet_wallet`／`fund`／`sweep`／`TESTNET_URL`，不得新增任何主網路徑）。
+
+注意：`harness.fund` 對新錢包會因 1 USDC 開戶費而逾時（送 12 到 11）——測試內 `except TimeoutError` 後以 `info.user_state` 確認餘額 > 5 再繼續；不要改 harness。
+
+一個測試函式，步驟與斷言：
+1. 新錢包 W 入金；`EnvFileKeyStore(tmp_path)` 生成正式金鑰 X；以 `build_approve_agent`＋`agent_name_with_expiry("filet", approval_valid_until_ms(now))` 簽署並送出 → `ok`；`HyperliquidAdapter.query_agents(W)` 查到 X、`days_left` ∈ {179, 180}。
+2. X 掛一張遠離市價的 BTC 限價單（價格＝mid×0.8 四捨五入到百位、名目約 12 USDC）→ resting。
+3. 再簽一次 X（同名、帶新 `valid_until`）→ 回應含 `Extra agent already used`（釘住 E4）。
+4. keystore `stage` 生成 Y；簽 Y（同名）→ `ok`。
+5. 建 `AgentWatch`（`in_use=X`、真 adapter 的 `query_agents`、真 keystore、`rebind` 換 SDK `Exchange.wallet`）→ `tick(force=True)` → `view.switch_to == "staged_file"`。
+6. 用同一個 `Exchange` 物件撤掉步驟 2 的掛單 → `success`（證明換簽章者後真的能寫入，且 E8 成立）。
+7. `promote_staged` → 再 `tick(force=True)` → `status == "authorized"`、`switch_to is None`。
+8. `finally`：`sweep(W, faucet)`。
+
+**驗收（主線程親跑，需 Keychain 內的測試網水龍頭）：** `uv run pytest tests/integration/test_agent_rotation_testnet.py -m integration -q` → 1 passed。builder 沒有水龍頭時回報「未實跑」，不得宣稱通過。
+
+### Task 9 `@inline`：RUNBOOK 與架構文件
+
+**Files:** Modify `deploy/RUNBOOK.md`、`docs/architecture.md`。
+
+RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——代理（agent）＝客戶授權給引擎代為下單的子金鑰，不能提領；預備金鑰＝續簽時先生成、等客戶簽完才生效的新子金鑰；轉正＝預備變正式。(2) §1 的 E1–E10 摘要表。(3) 查法：`extraAgents` 的 curl、`/api/ops/health` 的 `agent_status`／`agent_valid_until_ms`、`state/<id>/var/copytrade/agent_alerts.json`。(4) 部署順序與理由：`filet-keysvc` → `filet-api` → 逐一 `filet-follower@*` → 前端；舊 API 讀新心跳、新 API 讀舊心跳都相容；**引擎重啟第一輪會重算倍率，有倉位先評估**。(5) 手動救援：客戶已簽新位址但引擎沒換（看心跳 `agent.address`）、轉正失敗（`agent.key.retired-*` 還原步驟）、`User has pending agent removal`（E7，稍後重試）。(6) `agent.key.retired-*` 不自動清，清理前先確認該位址不在 `extraAgents`。(7) 到期前 15 分鐘自動平倉（U5）：觸發與解鎖條件（D14、D15）、鎖檔 reason `agent_expiry`、關閉方式 `COPY_AGENT_EXPIRY_FLATTEN=false`（改 env 後要重啟該 follower）、誤觸後的人工處置（確認授權有效後刪鎖檔的指令沿既有 kill switch 段落）。專案根 `CLAUDE.md` 紅線 5 之下補一行：引擎在代理授權到期前 15 分鐘會自動 reduce-only 全平（2026-12-24 使用者裁決）。`docs/architecture.md` 在金鑰服務與引擎兩段各補一段對應說明。
+
+**驗收：** `rg -n "agent.next.key|retired-|valid_until" deploy/RUNBOOK.md` 三者皆有命中；文件中的路徑以 `ls`／`rg` 實查存在。
+
+### Task 10：審核（主線程派 `reviewer`）
+
+輸入：`git diff main...HEAD`、本檔、全套測試輸出。除一般正確性外必盯：
+1. 私鑰外洩面：log、例外訊息、回應、心跳、`repr`、測試輸出。
+2. D5 是否處處成立（任何一處把「讀不到」當成「未授權」或「空清單」都是 Critical）。
+3. 轉正的原子性與 D8 競態（API 先轉正、引擎後 tick）。
+4. `stage` 是否可能被呼叫成「覆寫既有預備金鑰」或「替別人的帳號生成」。
+5. `rebind` 之後是否還有任何路徑持有舊 signer。
+6. Task 5 的測試是否真的走到下單路徑（計數器 > 0），Task 4 的三個變異是否真的被抓到——reviewer 親自重做變異，不採信 builder 的回報。
+7. 對照 §4「不做」逐條確認沒有越界。
+8. Task 5A：`trip` 本體零改動；任何會讓平倉在**授權還很久才到期**時觸發的路徑都是 Critical（單位錯置、`valid_until_ms` 來源不是使用中的那把位址、續簽後沿用舊到期時刻）；解鎖函式對其他 reason 的鎖零影響；視窗內續簽成功時不得平倉。reviewer 親自重做 Task 5A 的三個變異。
+
+持續修到 0 Critical／0 Warning（2026-10-11 裁決）。之後主線程向使用者回報並**等使用者明確同意才部署**。
+
+## 7. 殘留風險（上線後仍存在，已知並接受或待觀察）
+
+- 客戶簽完到引擎換金鑰之間最多一輪（約 60 秒）寫入會被拒；掛單不受影響（E8），下一輪對帳補上。
+- E7 的 pending removal 持續時間未量；連續續簽兩次的第二次會被 HL 拒絕，前端顯示 HL 的錯誤。
+- 客戶若有其他三個具名代理占滿名額，且我方代理已到期（名字查不到）→ 新增會被 HL 拒絕；前端顯示 HL 的錯誤，需客戶自行移除一個。
+- 引擎查 `extraAgents` 的 HL 權重未量測；基準頻率每 follower 每 600 秒一次，續簽視窗內每輪一次（上限 30 分鐘）。部署後看 `journalctl -u 'filet-follower@*'` 有無 429。
+- U5 上線後，到期時部位已被平掉；仍會留下無人管理部位的情形只剩：引擎在到期前 15 分鐘那段時間沒在跑、平倉單被交易所拒絕或部分成交未完（走既有殘留暴險告警）、`COPY_AGENT_EXPIRY_FLATTEN=false`、或授權不是自然到期而是被客戶在別處取代／移除（沒有預告，無從提前平倉）。
+- U5 的代價：客戶若拖到最後 15 分鐘才續簽，部位會先被平掉（實現損益、付手續費），續簽後再依 leader 現況重新建倉。到期前 14／7／3／1 天的提醒文字會寫明這件事。
+
+## 8. 回報格式（每個 task）
+
+(a) 一段話：做了什麼、關鍵取捨；(b) 改動檔案清單（路徑:行號範圍）；(c) 每條驗收的指令與輸出末尾；(d) plan 沒涵蓋而你需要主線程裁決的事（沒有就寫「無」）。未滿足的驗收要明說。不要貼大段原始碼。你必須親自執行全部步驟，不得使用 Agent 工具再委派。
+
+## 9. 進度（主線程維護）
+
+| Task | 狀態 | commit | 主線程親跑的驗收 |
+|---|---|---|---|
+| 1 | 未開始 | | |
+| 2 | 未開始 | | |
+| 3 | 未開始 | | |
+| 4 | 未開始 | | |
+| 5 | 未開始 | | |
+| 5A | 未開始 | | |
+| 6 | 未開始 | | |
+| 7 | 未開始 | | |
+| 8 | 未開始 | | |
+| 9 | 未開始 | | |
+| 10 | 未開始 | | |
