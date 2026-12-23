@@ -447,7 +447,7 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 | 1 | 完成 | `1ea7b27` | 全套 3945 passed／ruff 乾淨／`extraAgents` 兩處皆經 `parse_extra_agents`／介面與 plan 一致 |
 | 2 | 完成 | `3b9ac44` | 全套 3981 passed／ruff 乾淨／payload handler 已讀 |
 | 3 | 完成 | `34b51a3` | 全套 3981 passed／`promote_staged` 順序已讀（link→replace）／分派改查表 |
-| 4 | 未開始 | | |
+| 4 | 完成（T4-fix1 併入 T5） | `a101dd7` | `tests/test_agent_watch.py` 68 passed／ruff 乾淨／主線程親做六個變異全數被抓到（decide 反向、due_alert 取最大、不 rebind、平倉視窗上界 ×10、unknown 當 unauthorized、已過期算在視窗內） |
 | 5 | 未開始 | | |
 | 5A | 未開始 | | |
 | 6 | 未開始 | | |
@@ -461,3 +461,5 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 - **R1（T1 回報，2026-12-24）**：`tests/publicapi_helpers.py` 的 `FakeHL.agents` 維持 dict 子類 `_AgentsByUser`（同時支援 `hl.agents[k] = [...]` 與 `hl.agents(user)`），**不改**既有四個測試。登記名與到期時刻用 `FakeHL.agent_names`／`FakeHL.agent_valid_until_ms`（鍵＝小寫位址）。Task 6 需要「`hl.agents` 拋例外」時，在 `FakeHL` 加一個屬性 `agents_error: Exception | None = None`，`agents(user)` 被呼叫時若不為 None 就拋它——只加這一個注入點。
 - **R2（T1 回報）**：`extraAgents` 回應不是 list 時，兩個讀取端現在都拋 `ValueError`（原本是 `TypeError`／`AttributeError`）。Task 5、6 處理讀取失敗時一律 `except Exception`（D5：任何讀取失敗都是 unknown），不得只接特定型別。
 - **R3（T3 回報，主線程認可）**：`promote_staged` 轉正前先檢查預備檔權限（不安全 → `PermissionError`）；同一秒重試時 retired 檔已存在且與 `agent.key` 同 inode 視為已連好；`handle_promote` 在 `os.replace` 成功後讀新正式檔失敗會回 `internal`（實際已轉正）——Task 6 的解析順序步驟 2（比對 `keysvc.address`）負責接住這種情形，**Task 6 的測試要涵蓋它**（`promote` 回錯誤但 `keysvc.address` 已是新位址 → DB 仍被更新）。
+- **R4（T4 回報，主線程認可）**：`rebind` 拋例外 → 該輪 view 為 `unauthorized`、`valid_until_ms=None`（不拿新金鑰的到期日去觸發平倉）；`snapshot()["checked_at_s"]`＝最後一次成功讀到鏈上的時間；`AgentView.address` 一律小寫；時鐘倒退時重發未授權告警；`is_agent_rejection` 片語偏寬只會多查一次鏈上，接受。
+- **T4-fix1（主線程裁決，併入 Task 5 執行）**：門檻告警與未授權告警目前是「先記為已發、再呼叫 notifier」，發送失敗就永久漏掉。改成：`AgentWatch._notify` 回傳 notifier 的回傳值；`_on_authorized` 只有在回傳值**不是 `False`** 時才把門檻併入 `sent`；`_on_unauthorized` 只有在回傳值不是 `False` 時才更新 `unauthorized_alerted_at_s`。notifier 拋例外視同 `False`。新增測試：notifier 第一次回 `False`、600 秒後下一次查核回 `True` → 同一個門檻被重送一次且之後不再送；未授權告警同理。`Notifier` 介面回傳值語意見 `src/spark/copytrade/notifier.py:8-28`。
