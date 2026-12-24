@@ -3453,6 +3453,12 @@ failed unit > 0、取樣器 20 分沒新資料。去重：首次即發、持續�
 - 引擎在「未授權」時 `run_cycle` **照跑**（寫入被交易所拒絕，這是 12-21～12-23 的既有行為），只是多了偵測、告警、心跳。
 - 客戶在儀表板「策略狀態」看得到到期日；剩 ≤30 天或已到期才出現「重新授權」按鈕。到期資訊由 **API 即時查鏈上**
   （每帳號行程內快取 300 秒，續簽確認時清除），不讀心跳。
+- **金鑰服務讀不到時，儀表板顯示「—」而不是「已到期」**（R13）：API 判定授權時要比對金鑰服務回的位址；金鑰服務暫時讀不到、
+  而鏈上清單非空（清單裡可能就有客戶剛續簽的新位址），這一次回 `known: false`，**不快取**（金鑰服務恢復後下一次請求就能判定），
+  續簽 payload 端點同情況回 502「金鑰服務暫時不可用」、不備新金鑰。鏈上清單為空仍是「已到期」（清單空＝確定沒有授權，與金鑰服務無關）。
+- **每輪結束前會再判一次到期視窗**（R14）：`run_cycle` 之後再呼叫一次 `handle_agent_expiry`。帶著回撤／成本熔斷的鎖進入最後 15 分鐘、
+  而該鎖在同一輪被解開（冷靜期屆滿或客戶簽了立即恢復）並照常跟單時，當輪就會收尾並改上 `agent_expiry` 鎖，
+  不讓最後 15 分鐘開的新倉留到授權失效之後。殘留：`run_cycle` 執行期間剛好跨過到期時刻時，第二次判定已不在視窗內。
 
 **Telegram 告警節奏**（來源 `src/spark/agent_authz.py` 的 `ALERT_THRESHOLDS_DAYS = (14, 7, 3, 1)`、
 `src/spark/copytrade/agent_watch.py`、`scripts/run_copytrade.py`）：
@@ -3499,8 +3505,10 @@ sudo jq '{agent, killswitch_tripped, halt: .risk.halt, last_cycle}' \
   /var/lib/filet-exchange/engine/health/<account_id>.json
 ```
 
-`agent` 五個欄位：`known`（引擎是否曾成功查到鏈上；`false`＝無監看或從未成功）、`status`（`authorized`／`unauthorized`／
-`unknown`）、`address`（引擎判定該用的代理位址，小寫）、`valid_until_ms`、`checked_at_s`（最後一次**成功**讀到鏈上的時間）。
+`agent` 五個欄位：`known`（引擎是否曾成功查到鏈上；`false`＝無監看或從未成功）、`status`（`authorized`／`unauthorized`；
+`known` 為 `false` 時是 `null`）、`address`（引擎判定該用的代理位址，小寫）、`valid_until_ms`、`checked_at_s`（最後一次**成功**讀到鏈上的時間）。
+**讀取失敗時 `status` 沿用上次成功讀到的值**（不會變成 `unknown`；D5），所以要看 `checked_at_s` 才知道這個狀態有多新——
+`checked_at_s` 遠落後現在＝近來都讀不到鏈上（連續 6 次失敗會發一則 `agent_check_unknown` warn）。
 `last_cycle.result == "agent_unauthorized"` ＝引擎判定授權不在鏈上（儀表板 `status.signal_source_ok` 會因此是 false）。
 舊版引擎的心跳沒有 `agent` 鍵，面板上兩格顯示未知，不是錯誤。
 
@@ -3551,7 +3559,24 @@ NEXT_PUBLIC_SITE_ORIGIN="https://trade.filet.app" bash /opt/filet/spark/deploy/o
 - ⚠️ **部署前先跑 §4(a) 的一次列出**，確認沒有 follower 的授權剩餘 ≤15 分鐘或已過期：新引擎一啟動第一輪就會查鏈上，
   剩餘 ≤15 分鐘會**立刻自動平倉**（第 8 節）。已知案例（2026-12-24 時點）：`0x6b3e7…c232c` 授權 2026-12-27 14:45 UTC 到期，
   使用者裁決（U4）它不趕本功能、到期後由錢包主人到 HL 官網手動重簽——**若在它到期前升級該顆引擎，引擎會在 14:30 UTC 自動平倉停跟**，
-  錢包主人重簽後（E9）才會自動恢復。要避開就等它重簽之後再重啟那一顆，或自行決定接受。
+  錢包主人重簽後（E9）才會自動恢復。**這是部署前要先由使用者決定的事**（R12、R15），兩個選項與後果：
+  - **升級它**：2026-12-27 14:30 UTC 引擎自動平倉停跟；錢包主人在到期前用儀表板「重新授權」續簽（換新金鑰）則不中斷、不平倉；
+    到期後才重簽則平倉停跟期間無跟單，重簽後（E9）自動恢復。
+  - **跳過它**：維持舊行為——到期後部位無人管理，直到有人到 HL 官網手動重簽（U4）。
+- **要跳過某一顆（例如 `0x6b3e7…`）**：`reload_follower.sh` 一律重啟全部、沒有排除參數，所以跳過要改用逐一重啟並排除單顆
+  （把 `<要跳過的 account_id>` 換成該顆的 account_id，例如 `f` ＋ 地址去掉 `0x`）：
+
+```bash
+SKIP='filet-follower@<要跳過的 account_id>.service'
+for u in $(systemctl list-units 'filet-follower@*' --no-legend --plain | awk '{print $1}'); do
+  [ "$u" = "$SKIP" ] && { echo "skip $u"; continue; }
+  echo "restarting $u ..."; sudo systemctl restart "$u" || echo "  FAILED: $u"; sleep 3
+done
+```
+
+  ⚠️ **「不重啟」本身不是保證**：程式已經換新，被跳過的那一顆**之後只要因任何原因重啟**（崩潰後 systemd 自動重啟、主機重開）就會跑新版，
+  並在到期前 15 分鐘自動平倉。要保證它不在到期前自動平倉，另在它的 env（`/etc/filet/followers/<account_id>.env`）先加一行
+  `COPY_AGENT_EXPIRY_FLATTEN=false`（**下次啟動才生效**；只關觸發、不關續簽後解鎖，R7）；錢包主人重簽後移除該行並重啟該 follower。
 - 新增 env 只有 `COPY_AGENT_EXPIRY_FLATTEN`（可省略，缺省＝開），不需要改任何 unit 檔或範本。
 - 部署後驗收：每顆 follower 的心跳 `agent.known == true`、`agent.status == "authorized"`、`agent.address` 等於鏈上的一個位址
   （§4(b)）；`sudo journalctl -u 'filet-follower@*' --since '10 min ago' -p warning` 沒有 HL 429（引擎基準查詢頻率是每顆每 600 秒一次，
@@ -3564,8 +3589,11 @@ NEXT_PUBLIC_SITE_ORIGIN="https://trade.filet.app" bash /opt/filet/spark/deploy/o
 1. §4(a) 查鏈上：新位址（§4(e) 的 `agent.next.key` 或 `agent.key` 位址）在不在 `extraAgents`？**不在**＝客戶其實還沒簽成功，
    不是我們的問題（客戶端會看到 HL 回的錯誤訊息，例如第 6 節(丙)）。
 2. 在鏈上、但引擎沒換：先看是不是收到了 `agent_rebind_failed` 或 `agent_check_unknown`（前者看 journal 原因，後者查 HL 連線）。
-3. 輕量催促（不重啟）：`sudo -u filet-engine touch /etc/filet/keys/<account_id>/agent.next.key`——檔案簽名（inode＋mtime）一變，
+3. 輕量催促（不重啟）：`sudo -u filet-engine touch -c /etc/filet/keys/<account_id>/agent.next.key`——檔案簽名（inode＋mtime）一變，
    引擎下一輪就重查並換用。若預備檔已不存在（已轉正），金鑰檔早已變動、引擎本來就會重查，這一步不適用。
+   ⚠️ **不要拿掉 `-c`**：`-c` ＝檔案不存在時**什麼都不做**。沒有 `-c` 的 `touch` 在預備檔不存在時會建出一個**空的、權限不對**的
+   `agent.next.key`（通常 0644），之後金鑰服務的 `stage`／`staged_address` 會在權限檢查拋錯，續簽與確認一律 502「金鑰服務暫時不可用」，
+   要人工刪掉那個空檔才恢復。
 4. 還是不換 → 最後手段是重啟該 follower：`sudo systemctl restart filet-follower@<account_id>`。啟動時引擎以 `agent.key` 為使用中、
    發現預備檔在鏈上就會換。⚠️ **重啟第一輪會重算倍率，有倉位先評估**（見第 5 節）。
 
@@ -3591,8 +3619,10 @@ sudo -u filet-engine sh -c 'cd /etc/filet/keys/<account_id> \
 
 **(丁) 引擎進入「未授權」且客戶不會用儀表板**：請客戶到 HL 官網（`https://app.hyperliquid.xyz/API`）**原位址重簽**。
 ⚠️ 限制：**只有已到期才行（E9）**；授權還有效時重簽同一位址會被拒（E4：`Extra agent already used.`）。官網重簽不帶 `valid_until`，
-所以只有 **90 天**（E1），並且 90 天後又會到期；之後請他改用儀表板續簽（180 天）。重簽成功後，引擎下一次查鏈上時看到使用中位址回到鏈上（已知的到期時刻已過時每輪都查；引擎若在未授權期間重啟過，最慢約 10 分鐘）→ `authorized` →
-若有 `agent_expiry` 的鎖會自動解除（第 8 節）。
+所以只有 **90 天**（E1），並且 90 天後又會到期；之後請他改用儀表板續簽（180 天）。重簽成功後，引擎下一次查鏈上時看到使用中位址回到鏈上 → `authorized` →
+若有 `agent_expiry` 的鎖會自動解除（第 8 節）。**官網重簽後最慢約 10 分鐘恢復**，與引擎有沒有重啟過無關：判成未授權之後引擎不再保留到期時刻
+（`decide` 對 `unauthorized` 不帶 `valid_until_ms`），`should_check` 的「已知到期時刻已過就每輪查」不再成立，之後只剩每 600 秒（`CHECK_INTERVAL_S`）
+的定時查詢；要更快就重啟該 follower（啟動第一輪必查，仍須照第 5 節先確認倉位）。
 
 #### 7. `agent.key.retired-*` 的清理原則
 
@@ -3636,6 +3666,17 @@ sudo jq '{reason, tripped_at, phase}' /opt/filet/state/<account_id>/var/copytrad
 `authorized`、`vu − 現在 > 900 秒`（＝已續簽到遠期）→ 自動刪鎖、發 info「代理授權已更新，解除到期鎖定、恢復跟單」，下一輪起照常跟單
 （依 leader 現況重新建倉，需要承擔重新進場的成本）。其他 reason 的鎖（回撤、成本熔斷、leader 撤銷、owner_close、營運緊急停機）一律不動。不清任何高水位。
 鎖的 `phase` 若停在 `flatten_in_progress`（收尾中途崩潰）屬於既有情況，見 §5.5.4 末段。
+
+**鎖定期間 Telegram 會看到的兩則既有訊息（對 `agent_expiry` 不適用，忽略）**：`agent_expiry` 鎖存在的每一輪，引擎既有的熔斷路徑仍會發——
+
+- (a) warn（`killswitch.py` 的 `auto_rearm_if_cooled_down`，`dedup_key` 為 `rearm_blocked:agent_expiry`）：
+  「維持鎖定：觸發原因為 `agent_expiry`，不屬於可自動恢復的風險事件（leader 撤銷、營運端緊急停機等只能人工處理）」；
+- (b) critical（`loop.py` 的 `run_cycle` 已熔斷短路，`dedup_key` 為 `tripped`）：
+  「kill switch 已 tripped（…/var/copytrade/killswitch.tripped），本輪跳過所有交易動作；re-arm＝人工刪除該檔」。
+
+這兩句講的是一般熔斷的恢復方式，**對 `agent_expiry` 不適用**：正確的恢復方式是客戶續簽，引擎會自動解鎖（上方「解鎖條件」）。
+**不要照訊息去刪鎖檔**：視窗內刪了，下一輪會再平倉一次；到期後刪了，引擎的單也只會被交易所拒絕。
+這兩則訊息的文字**本次刻意不改**（plan §4：不動 `loop.py`／既有熔斷路徑；要改文字需使用者同意動核心迴圈）。
 
 **關閉開關 `COPY_AGENT_EXPIRY_FLATTEN=false`**（每帳號，寫在 `/etc/filet/followers/<account_id>.env`，**不熱載入，改完要重啟該 follower**）：
 
