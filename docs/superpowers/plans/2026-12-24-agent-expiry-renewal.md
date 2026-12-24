@@ -459,6 +459,56 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 
 持續修到 0 Critical／0 Warning（2026-10-11 裁決）。之後主線程向使用者回報並**等使用者明確同意才部署**。
 
+### Task 10-fix1 `@inline`：第一輪審核的修正（裁決 R13–R15）
+
+第一輪審核報告全文：`docs/superpowers/research/2026-12-24-agent-expiry-review-round1.md`（1 Critical／5 Warning／4 Suggestion）。主線程已親跑審核者的兩支重現腳本，C1 與 W1 都重現。以下每一項都要做。
+
+**不變的事：** `src/spark/copytrade/loop.py`、`orders.py`、`positions.py`、`killswitch.py` 零改動；不改 `deploy/reload_follower.sh`；其他熔斷原因的既有行為不變。
+
+**F1（C1，R13）`src/spark/publicapi/app.py` `_resolve_agent`：金鑰服務讀不到時不得判成「已到期」。**
+- 在一次解析內記錄「金鑰服務是否有任何一次讀取失敗」（`keysvc.address` 拋例外、或 `keysvc.staged_address` 拋例外）。
+- 走到步驟 4（鏈上沒有任何一把我方已辨識的金鑰）時：若**有讀取失敗且鏈上清單非空** → 回 `dict(_AGENT_UNKNOWN)`（`known False`）；鏈上清單為空 → 照舊 `authorized False`（清單空＝確定沒有授權，與金鑰服務無關）；沒有讀取失敗 → 照舊 `authorized False`。
+- 步驟 3 的 `promote` 失敗路徑（R9）不變。
+- `_agent_cache_put` 成為唯一把關點：`result.get("known") is not True` 的結果**不寫入快取**（兩個呼叫點都因此不快取 unknown）。
+- `POST /api/me/agent/renewal/payload`：`_resolve_agent` 回 `known False` 時回 502 `"金鑰服務暫時不可用"`，**不呼叫** `keysvc.stage`（不在看不清現況時叫客戶簽東西——預備金鑰若其實已上鏈，再簽同一把會被 HL 拒，E4）。
+- 測試（`tests/test_api_agent_renewal.py`）：(a) DB 位址 X 不在鏈上、預備位址 Y 已在鏈上、`keysvc.address` 與 `staged_address` 都失敗 → `/api/me/dashboard` 的 `status.agent.known is False`；金鑰服務恢復、時鐘只前進 120 秒（仍在 300 秒內）→ 再查為 `authorized True`、`promote` 恰一次（證明 unknown 沒被快取）；(b) 只有 `staged_address` 失敗、`address` 正常且等於 DB 位址、鏈上清單非空 → `known False`；(c) 金鑰服務失敗但鏈上清單為空 → `authorized False`（既有行為，釘住）；(d) 金鑰服務正常、鏈上只有一把不認得的別人代理 → `authorized False`（不退化成 unknown）；(e) payload 端點在 (a) 的情境 → 502、`stage` 未被呼叫。
+
+**F2（W1，R14）`scripts/run_copytrade.py` `cycle()`：`run_cycle` 之後再判一次到期視窗。**
+- 現況：`handle_agent_expiry` 只在 cycle 開頭跑；此時若帳號帶著別種原因的鎖（回撤／成本熔斷），觸發被略過，之後 `risk_applier.consume_unlock_request` 或 `run_cycle` 內的 `auto_rearm_if_cooled_down` 可能在同一輪把鎖解開並照常跟單——最後 15 分鐘內開了新倉，最壞情況（解鎖落在到期前最後一輪）新倉在授權失效後無人管理。
+- 修法：`report = run_cycle(...)` 之後（shadow 落檔與 `agent_force` 那兩段之後、`hb["result"]` 判定之前）**再呼叫一次** `handle_agent_expiry`，參數與開頭那次相同（同一個 `agent_view`、`now_ms` 重新取 `_now_s()`）。函式本身已冪等：已上鎖不重複平倉、視窗外不動作。不加任何新旗標、不動 `run_cycle`。寫清楚註解（為什麼要兩次）。
+- 殘留（接受，寫進 §7）：`run_cycle` 執行期間剛好跨過到期時刻時，第二次判定已不在視窗內。
+- 測試（`tests/test_agent_expiry_flatten.py`，沿用 `_World`）：(a) 剩 600 秒、帶一個冷靜期早已屆滿的 `drawdown` 鎖 → **第一輪結束時**鎖存在且 reason 為 `agent_expiry`、收尾（`wind_down`）恰一次；第二輪不重複收尾；(b) 視窗內、鎖的 reason 是 `leader_revoked`（不可自動恢復）→ 一輪後鎖檔內容逐位元組不變、沒有收尾；(c) 視窗外的一般 cycle → 兩次判定都不發任何 `killswitch` critical、不上鎖；(d) 一般視窗內觸發（開頭就觸發）→ 整輪收尾恰一次，不因第二次判定而兩次；(e) `flatten_enabled=False` 的 (a) 情境 → 不上 `agent_expiry` 鎖。
+- 變異證據：拿掉第二次呼叫 → (a) 失敗。
+
+**F3（W2）補測試：到期時刻必須取自使用中那把位址。**
+- 引擎（`tests/test_agent_watch.py` 或 `tests/test_agent_expiry_flatten.py`）：`extraAgents` 放兩把——第一把是不認得的別人代理、600 秒後到期；第二把是我方使用中、180 天後到期 → `view.valid_until_ms` 等於我方那把、不平倉。順序對調再測一次。
+- API（`tests/test_api_agent_renewal.py`）：同樣兩把 → `status.agent.authorized True`、`days_left` 取自我方那把。
+- 變異證據：`agent_watch.py` 的 `decide` 把 `hit.valid_until_ms` 改成 `agents[0].valid_until_ms` → 新測試失敗。
+
+**F4（W5）補測試：** `StatusCard.agentExpiry.test.tsx`——`agent={known:false, authorized:null, …}` 且 `state` 為 `following`、`halted` 各一 → 徽章文字是既有的「跟單中」／「已停止」、`data-state` 不是 `auth-expired`。變異證據：`StatusCard.tsx` 的 `authExpired` 改成 `status?.agent != null && status.agent.authorized !== true` → 新測試失敗。
+
+**F5（Suggestion 1）補測試：** `tests/test_run_copytrade_agent_watch.py`——本輪 `report.tripped` 且授權 `unauthorized` → 心跳 `last_cycle.result` 維持 `tripped`（不被覆寫成 `agent_unauthorized`）。變異證據：拿掉 `and hb["result"] != "tripped"` → 失敗。
+
+**F6（Suggestion 4）補測試：** `web/src/app/settings/page.test.tsx` 的 (k) 加 `owner_close`、`cost_breach`、`total_drawdown` 參數（既有呈現不變、不出現 `agentExpiryNote`）。變異證據：提前 return 條件加上 `|| halted.reason === "owner_close"` → 失敗。
+
+**F7 文件（`deploy/RUNBOOK.md` §5.8m；W3、W4、Suggestion 2、3，R15）：**
+1. 第 6 節(甲)3 的「輕量催促」指令改成 `sudo -u filet-engine touch -c /etc/filet/keys/<account_id>/agent.next.key`，並寫明：`-c`＝檔案不存在時**什麼都不做**；**不要拿掉 `-c`**——沒有 `-c` 會建出一個空的、權限不對的預備檔，之後續簽與確認一律 502，要人工刪掉那個空檔才恢復。
+2. 第 5 節步驟 3 之後補「要跳過某一顆」的做法（R15）：(i) 逐一重啟、排除單顆的指令：
+   ```bash
+   SKIP='filet-follower@<要跳過的 account_id>.service'
+   for u in $(systemctl list-units 'filet-follower@*' --no-legend --plain | awk '{print $1}'); do
+     [ "$u" = "$SKIP" ] && { echo "skip $u"; continue; }
+     echo "restarting $u ..."; sudo systemctl restart "$u" || echo "  FAILED: $u"; sleep 3
+   done
+   ```
+   (ii) 寫明：程式已經換新，被跳過的那一顆**之後只要因任何原因重啟**（崩潰後自動重啟、主機重開）就會跑新版——「不重啟」本身不是保證；要保證它不在到期前自動平倉，另在它的 env 先加一行 `COPY_AGENT_EXPIRY_FLATTEN=false`（下次啟動才生效；只關觸發，R7），錢包主人重簽後移除該行並重啟。(iii) 把「`0x6b3e7…c232c` 要不要在 2026-12-27 14:45 UTC 之前升級」明寫成**部署前要先由使用者決定的事**，兩個選項與各自後果並列（升級＝14:30 UTC 自動平倉停跟、或錢包主人在到期前用儀表板續簽則不中斷；跳過＝維持舊行為，到期後部位無人管理直到手動重簽）。
+3. 第 8 節補一段「鎖定期間 Telegram 會看到的兩則既有訊息」：`agent_expiry` 鎖存在時，引擎既有的熔斷路徑仍會發 (a) warn「維持鎖定：觸發原因為 `agent_expiry`，不屬於可自動恢復的風險事件（…只能人工處理）」與 (b) critical「kill switch 已 tripped…re-arm＝人工刪除該檔」（實際字串以 `src/spark/copytrade/killswitch.py` 與 `loop.py` 為準，引用前先 Grep）。這兩句對 `agent_expiry` **不適用**：正確的恢復方式是客戶續簽，引擎會自動解鎖；**不要照訊息去刪鎖檔**（視窗內刪了下一輪會再平倉一次，到期後刪了引擎的單也只會被拒）。註明這兩則訊息的文字本次刻意不改（plan §4 不動 `loop.py`）。
+4. 第 6 節(丁) 關於恢復時間的那句改成事實：未授權期間引擎**每 600 秒**查一次鏈上（判成未授權後不再保留到期時刻），所以官網重簽後**最慢約 10 分鐘**恢復，與引擎有沒有重啟過無關。先讀 `agent_watch.py` 的 `decide`／`should_check` 確認再寫。
+5. 第 4 節(b) 心跳 `agent.status` 的說明改準：先讀 `AgentWatch.snapshot` 與 `_on_unknown`，照實寫「讀取失敗時 status 沿用上次已知值，要看 `checked_at_s` 判斷這個狀態有多新」；若 `known=true` 時 status 確實不會是 `unknown` 就把它從可能值移除。
+6. 第 3 節補兩句：金鑰服務讀不到時儀表板顯示「—」而不是「已到期」（R13）；每輪結束前會再判一次到期視窗（R14）。
+
+**驗收（主線程親跑）：** `uv run pytest -q` 全綠；`uv run ruff check src tests scripts`；`cd web && npm test && npm run typecheck`；`git diff 70c9981 --stat -- src/spark/copytrade deploy/reload_follower.sh` 為空；主線程重跑審核者的兩支重現腳本（`probe_keysvc_down.py` 第一次查應為 `known False`、第二次為 `authorized True`；`test_probe_rearm_in_window.py` 第一輪結束即為 `agent_expiry` 鎖）；F2–F6 的變異由主線程重做。
+
 ## 7. 殘留風險（上線後仍存在，已知並接受或待觀察）
 
 - 客戶簽完到引擎換金鑰之間最多一輪（約 60 秒）寫入會被拒；掛單不受影響（E8），下一輪對帳補上。
@@ -467,6 +517,13 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 - 引擎查 `extraAgents` 的 HL 權重未量測；基準頻率每 follower 每 600 秒一次，續簽視窗內每輪一次（上限 30 分鐘）。部署後看 `journalctl -u 'filet-follower@*'` 有無 429。
 - U5 上線後，到期時部位已被平掉；仍會留下無人管理部位的情形只剩：引擎在到期前 15 分鐘那段時間沒在跑、平倉單被交易所拒絕或部分成交未完（走既有殘留暴險告警）、`COPY_AGENT_EXPIRY_FLATTEN=false`、或授權不是自然到期而是被客戶在別處取代／移除（沒有預告，無從提前平倉）。
 - U5 的代價：客戶若拖到最後 15 分鐘才續簽，部位會先被平掉（實現損益、付手續費），續簽後再依 leader 現況重新建倉。到期前 14／7／3／1 天的提醒文字會寫明這件事。
+
+- （第一輪審核觀察 O1）新舊兩把代理同時在鏈上（續簽時取名回落到 `cfg.agent_name` 而與鏈上名不同、或舊代理是無名代理）：引擎只要使用中那把還在鏈上就不換，會在舊金鑰的視窗內多平倉一次，舊金鑰過期後換到新金鑰並自動解鎖。會自行恢復；改成「預備檔也在鏈上且到期更晚時優先換用」是設計變更，未做。
+- （O2）系統時鐘往回跳超過剩餘視窗：`agent_expiry` 鎖會被解開，時鐘追上後再平倉一次。NTP 以 slew 調整，風險低。
+- （O3）多分頁同時送 payload 與 confirm：可能備出第三把金鑰，之後續簽被 HL 以 E4 拒絕直到舊的過期。需要兩個請求剛好交錯。
+- （O4）`agent_expiry` 鎖期間客戶送「平倉並撤銷」：被既有的已熔斷短路略過（部位本來就已平），續簽解鎖後該請求多半已逾時被丟棄並發 critical。回撤鎖下也是同樣的既有行為。
+- （R14 殘留）`run_cycle` 執行期間剛好跨過到期時刻：第二次視窗判定已不成立，該輪若開了新倉不會被平。
+- `agent_expiry` 鎖期間，既有熔斷路徑會發「只能人工處理」「re-arm＝人工刪除該檔」兩則訊息，對這個原因不適用；本次不改 `loop.py`／`killswitch.py` 的既有文字，只在 RUNBOOK 註明。要改文字需使用者同意動核心迴圈。
 
 ## 8. 回報格式（每個 task）
 
@@ -487,7 +544,7 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 | 7B | 完成 | `71f044f` | 全套 4165 passed, 43 deselected（主線程親跑）／ruff 乾淨／`npm test` 86 檔 914 passed／typecheck 無錯／diff 已讀／`src/spark/copytrade`、`src/spark/filet`、`scripts` 相對 `5fb544e` 零改動／主線程親做八個變異：七個被抓到（忽略 tripped、agent_expiry 仍給 resume_at、拿掉 note 分支、expiryHalt 不看 state、說明行對任何 halted 都出現、設定頁用 role=alert、設定頁改用 resumable 判斷），一個存活（`_dashboard_halt_reason` 拿掉 `hb.fresh`）——等價變異：呼叫端在心跳過期時 `tripped` 已是 None，接受。**畫面量測（production build＋Playwright，API 全 mock）**：390px 中英文浮層 left 39／right 319（視窗 390）、1280px left 145／right 425；開合前後卡片高度差 0；無橫向捲動；觸控點一下開、再點收、點外部收；`halt_reason=agent_expiry` 的兩個情境（到期前視窗內、已到期）都沒有「已完成平倉並撤銷」卡、有一行中性說明；沒有 `halt_reason` 的 halted 仍顯示該卡（既有行為不變）。設定頁只有單元測試、未截圖 |
 | 8 | 完成 | `2755ee9` | 主線程親跑測試網：`uv run pytest tests/integration/test_agent_rotation_testnet.py -m integration -q` → 1 passed（76 秒）／測試檔已讀（8 步驟齊、只用測試網、`finally` 有 sweep）／主線程親做一個變異（`rebind_agent_signer` 改成不換＋拿掉 wallet 斷言）→ 在步驟 6 失敗「換簽章者後撤單未被交易所接受」，證明步驟 6 是真的寫入證據、E5 在測試網成立。builder 取捨（主線程認可）：步驟 2 用 SDK `Exchange.order` 直接掛單、不帶 builder（測試網未核准 builder 費率；只在測試檔內）；步驟 3 用 httpx 直送以讀到被拒字串。`AgentWatch` 建構子實際參數名是 `in_use_address`（plan 寫 `in_use`） |
 | 9 | 完成（含主線程兩處小修） | `991bb02`＋小修 | RUNBOOK §5.8m 全文已讀（277 行）／`architecture.md` §6a 與 `CLAUDE.md` 紅線 5 新增行已讀（CLAUDE.md 1 增 0 刪）／主線程抽核：引用的章節（§3.2、§4.2、§5.5.4、§5.8l、§9.2）與腳本（`deploy/reload_follower.sh`、`deploy/ops/web_build_swap.sh`）存在；`key_files_signature`＝(inode, mtime_ns)（touch 會觸發重查）、`should_check` 的查核時機、`_resolve_agent` 的 DB 自癒三步與文件敘述一致。主線程小修：`config.py` 的 `agent_expiry_flatten` 註解對齊 R7（builder 發現）；RUNBOOK 第 6 節(丁)「下一輪」改寫準。**RUNBOOK 的指令未在正式機實跑**（文件已註明哪些是讀程式推論） |
-| 10 | 進行中 | | |
+| 10 | 第一輪：1 Critical／5 Warning／4 Suggestion（reviewer 親跑全套 4165 passed、前端 914 passed、自做 19 個變異存活 4 個）；主線程親跑兩支重現腳本，C1、W1 皆重現 → 修正中（Task 10-fix1） | | 報告：`docs/superpowers/research/2026-12-24-agent-expiry-review-round1.md` |
 
 ### 主線程裁決記錄
 
@@ -504,6 +561,9 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 - **R10（T7 回報，主線程認可）**：(a) `api.test.ts` 的手寫函式數 32→34（新增兩個續簽函式）。(b)「授權已到期」徽章用中性灰（`--text-dim`／`--inset`），不用琥珀或紅——到期的嚴重度由到期日那一列的文字顏色表達（2026-09-29 不放嚇人警示裁決）。(c) `StatusCard` 只在 `status.agent != null` 時掛 `AgentAuthRow`（舊後端、未啟用的帳號整列不出現）。(d) `loginAddress` 為空時按鈕 disabled。(e) confirm 的「5 次」＝含第一次共 5 次、間隔 2 秒；只有 409 `not_yet_onchain` 重試，其餘錯誤（502、409 `no_agent`）不重試、直接顯示中性的「確認中」（主線程補測試釘住）。(f) `retryDelayMs` 為測試用 prop。(g) 說明提示：滑鼠 hover、鍵盤 focus、點擊（觸控）三種開啟，Esc／移出／失焦／再點／點外部收起；說明元素 `position:absolute`＋`hidden`，不撐開版面。
 - **R11（主線程畫面實看，2026-12-24；plan 原本的缺口）**：D11 只處理了徽章標籤，沒有盤點「kill switch 上鎖後畫面上還有哪些東西會跟著出現」。實看發現 U5 平倉後儀表板會顯示「已完成平倉並撤銷…不會自動恢復…去 HL 移除 API wallet」、設定頁會顯示「被風控停止＋leader 已被下架」，都與事實相反；另外說明浮層在手機寬度超出螢幕。裁決：追加 Task 7B。熔斷原因取自心跳既有的 `risk.halt.reason`（不改心跳）；儀表板 `status` 多一個只有 `"agent_expiry"`／`None` 兩值的 `halt_reason`；此原因下不顯示指引卡、改顯示一行中性說明；設定頁改為中性提示＋導回儀表板。新增的一行說明只在「因授權到期而停跟」的狀態下出現，平常不佔版面（U6 的 hover 說明不變）。其他 reason 的既有呈現一律不動（含「回撤熔斷也顯示平倉並撤銷指引卡」這個既有現象——不在本 plan 範圍，回報使用者）。
 - **R12（T9 回報，主線程認可並提請使用者注意）**：部署時機與 `0x6b3e7…c232c`（2026-12-27 14:45:09 UTC 到期，U4 裁決到期後手動重簽）有交互作用——若在它到期前把該顆引擎升級到新版，引擎會在 14:30 UTC 依 U5 自動平倉停跟，錢包主人重簽後才自動恢復；另一方面新版上線後他也可以在到期前用儀表板「重新授權」（換新金鑰）直接續簽、不中斷。兩條路都符合已核可的設計，選哪一條是部署時的使用者決定，不由主線程決定。RUNBOOK §5.8m 第 5 節已寫明。retired 金鑰「至少 7 天觀察期」是建議值，非硬規則。
+- **R13（第一輪審核 C1，主線程裁決）**：Task 6 原文「keysvc 不可達 → 視同該步驟不成立」與 D5 衝突，**以 D5 為準**：金鑰服務讀取失敗且鏈上清單非空時，API 回 `known False`（畫面顯示「—」）、不快取；清單為空才判未授權。續簽 payload 在這種狀態下回 502，不備金鑰、不叫客戶簽。
+- **R14（第一輪審核 W1，主線程裁決）**：不改 `run_cycle`（§4）。在 `cycle()` 的 `run_cycle` 之後再判一次到期視窗：同一輪內若有別種鎖被解開並開了倉，當輪就收掉並上 `agent_expiry` 鎖。代價是極少數情況下多一次來回的手續費；換到的是「最後 15 分鐘開的倉不會留到授權失效之後」。沒有選「視窗內暫緩解鎖」：`auto_rearm` 在 `run_cycle` 內部，擋不到。
+- **R15（第一輪審核 W4，主線程裁決）**：RUNBOOK 提供排除單顆的重啟指令，並寫明「不重啟」不是保證（之後任何重啟都會跑新版），要保證得在該顆 env 加 `COPY_AGENT_EXPIRY_FLATTEN=false`。`0x6b3e7…c232c` 是否在到期前升級仍由使用者在部署時決定（R12）。不改 `reload_follower.sh`。
 
 ### Task 7 用的 API 介面（T6 實作結果，主線程已讀過程式核對）
 
