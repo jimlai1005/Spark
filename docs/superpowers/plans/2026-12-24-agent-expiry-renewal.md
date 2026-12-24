@@ -387,6 +387,38 @@ def _agent_authz(address: str, account_id: str, *, fresh: bool = False) -> dict:
 
 **驗收：** `export PATH="/Users/jim/.nvm/versions/node/v24.18.0/bin:$PATH" && cd web && npm test && npm run typecheck` 全綠；`rg -n "[\u4e00-\u9fff]" web/src/components/dashboard/AgentAuthRow.tsx web/src/components/dashboard/InfoHint.tsx` 除註解外零命中。
 
+### Task 7B `@inline`：到期停跟時的畫面一致性（主線程畫面實看後追加，裁決 R11）
+
+**背景（主線程 2026-12-24 用 production build＋Playwright 實看 `/dashboard` 量到的三個問題）：**
+
+- F1：390px 寬時說明浮層 `.dash-hint-pop` 超出螢幕右緣（中文 right=392、英文 right=455，視窗 390），英文版後半段被切掉讀不到。
+- F2：U5 自動平倉後 kill switch 上鎖 → 儀表板 `state="halted"` → `StatusCard` 無條件顯示既有的「已完成平倉並撤銷」指引卡（`closeAllDone`：「不會自動恢復…請至 Hyperliquid 官方介面移除 API wallet」）。這張卡是為客戶自己按「平倉並撤銷」寫的，與「重新授權後會自動恢復」正面矛盾，還會引導客戶去 HL 把授權移掉。
+- F3：同一個鎖在設定頁風控區（`HaltedNotice`）會被畫成紅色告警框：「你的跟單已被風控停止／風控門檻被觸發」＋依冷靜期算出的「預計自動恢復」時間＋「你跟隨的 leader 已被我們下架…請改選另一位 leader」。三句都不是事實。後端 `_halt_note` 對這個 reason 也會回「無法由你自助恢復…請聯絡我們」。
+
+**不變的事（不得更動）：** 其他 reason 的熔斷（`drawdown`／`total_drawdown`／`cost_breach`／`leader_revoked`／`owner_close`／空字串）在儀表板與設定頁的呈現**逐字不變**；`state` 仍是四態（D11）；心跳格式不動——熔斷原因早已在心跳 `risk.halt.reason`（引擎 `killswitch.halt_status` 產出，`scripts/run_copytrade.py` 的心跳發布器帶上）。
+
+**Files:** Modify `src/spark/publicapi/app.py`、`web/src/lib/api.ts`、`web/src/lib/copy.ts`（ZH／EN 對稱）、`web/src/components/dashboard/StatusCard.tsx`、`web/src/app/settings/page.tsx`、`web/src/styles/globals.css`；測試加在 `tests/test_api_agent_renewal.py`（或既有的 dashboard／risk API 測試檔，擇一）、`web/src/components/dashboard/StatusCard.agentExpiry.test.tsx`、設定頁既有的測試檔。
+
+後端：
+1. `_dashboard_status` 回傳多一個鍵 `halt_reason`（兩個 return 都要有；`mine is None` 時為 `None`）。值只有兩種：`"agent_expiry"` 或 `None`。判定：`hb.fresh` 且 `tripped is True` 且 `hb.data["risk"]["halt"]["reason"] == "agent_expiry"`（`risk`／`halt` 不是 dict、缺鍵一律當 `None`，不得 raise）。其他 reason 一律回 `None`——本欄位只為這一個分岔服務，不把其他原因外露成新的前端契約。常數取 `spark.copytrade.killswitch.REASON_AGENT_EXPIRY`（`app.py` 若已有從該模組 import 的慣例就沿用；沒有就在 `app.py` 內比對同一個常數，不得手寫第二份字串字面值）。
+2. `/api/me/risk` 的 `_halt_note`：在泛用的 `if reason:` 之前加 `reason == "agent_expiry"` 分支，回：`你的跟單因代理授權到期而停止交易（系統已在到期前自動平倉），不是風控門檻被觸發。到儀表板的「策略狀態」重新授權後會自動恢復，不需要在本頁簽署。`
+3. 同一端點 `halted` 區塊：reason 為 `agent_expiry` 時 `resume_at` 一律 `None`（這個鎖不看冷靜期，D13／D15），其餘欄位照舊（`resumable` 本來就會是 `False`）。
+
+前端：
+4. `api.ts`：`DashboardStatus` 加選填 `halt_reason?: "agent_expiry" | null`（選填理由同 `close_request`）。
+5. `StatusCard.tsx`：`const expiryHalt = state === "halted" && status?.halt_reason === "agent_expiry"`。`closeAllDone` 指引卡的條件改為 `state === "halted" && !expiryHalt`。`expiryHalt` 時在 `AgentAuthRow` 之後渲染一行中性說明 `<p className="dash-agent-note" role="status">{c.authExpiryHaltNote}</p>`（由 `StatusCard` 自己渲染，不依賴 `status.agent` 是否為 null）。徽章標籤邏輯不動（到期前 15 分鐘內是「已停止」，到期後由既有 `authExpired` 改成「授權已到期」）。
+6. `copy.ts` `dashboard.status` 新增 `authExpiryHaltNote`——ZH：`授權到期前，系統已自動平倉並停止跟單；重新授權後會自動恢復。` EN：`Ahead of the authorization's expiry, positions were closed and copying stopped. Copying resumes automatically after you renew.`
+7. `settings/page.tsx` `HaltedNotice`：`halted.tripped && halted.reason === "agent_expiry"` 時**提前 return** 一段中性提示（`<p className="hint" role="status">`，**不是** `ops-alert`、不是 `role="alert"`）：文字 `c.halted.agentExpiryNote`＋一個 `next/link` 到 `/dashboard`（文字 `c.halted.agentExpiryLink`）。不顯示觸發原因／冷靜期／預計自動恢復／恢復按鈕／`leaderRevokedNote`。`copy.ts` `settings.risk.halted` 新增——ZH：`agentExpiryNote: "跟單目前因授權到期而停止（系統已在到期前自動平倉），不是風控門檻被觸發。重新授權後會自動恢復。"`、`agentExpiryLink: "前往儀表板重新授權"`；EN：`"Copying is currently stopped because the authorization expired (positions were closed beforehand), not because a risk threshold was tripped. It resumes automatically after you renew."`、`"Go to the dashboard to renew"`。
+8. `globals.css`：說明浮層在窄螢幕不得超出視窗。做法自選（建議：定位基準改成 `.dash-agent-line`，浮層 `left:0`、`max-width:min(280px,100%)`；`InfoHint` 元件本身的 DOM 與行為不變）。不得用 JS 量測定位。
+
+**新文案紅線（2026-09-29 裁決）：** 不得出現「請儘速／立即／馬上／urgent／immediately／as soon as possible」等急迫用語，不加紅框或底色。
+
+測試（必須有）：
+- pytest：(a) 心跳新鮮＋`killswitch_tripped True`＋`risk.halt.reason="agent_expiry"` → `status.state=="halted"` 且 `status.halt_reason=="agent_expiry"`；(b) reason 為 `drawdown` → `halt_reason is None`、state 仍 `halted`；(c) `tripped False`、心跳過期、`risk` 缺席或不是 dict、`halt` 為 None → `halt_reason is None` 且不 raise；(d) 未活化帳號 `status.halt_reason is None`（鍵存在）；(e) `/api/me/risk`：reason `agent_expiry` → `halted.note` 含「重新授權」、不含「請聯絡我們」，`halted.resume_at is None`、`halted.resumable is False`；(f) reason `leader_revoked` 與 `drawdown` 的 `note`／`resume_at` 與改動前相同（釘住不變式）。
+- vitest：(g) `expiryHalt` → 找不到 `closeAllDone.title`、找得到 `authExpiryHaltNote`；(h) `halted` 但沒有 `halt_reason` → 指引卡照舊出現、沒有 `authExpiryHaltNote`；(i) `state="following"` 卻帶 `halt_reason="agent_expiry"`（不一致輸入）→ 沒有說明行；(j) 設定頁 reason `agent_expiry` → 沒有 `role="alert"`、沒有 `leaderRevokedNote`、沒有恢復按鈕、有指向 `/dashboard` 的連結；(k) 設定頁 reason `leader_revoked` 的既有呈現不變；(l) 新文案不含急迫用語（ZH／EN）。
+
+**驗收（主線程親跑）：** `uv run pytest -q` 全綠；`uv run ruff check src tests scripts` 無錯；`cd web && npm test` 全綠、`npm run typecheck` 無錯；`git diff main...HEAD --stat -- src/spark/copytrade src/spark/filet scripts` 相對 Task 7 完成時零新增改動（本 task 不碰引擎與心跳）；主線程重跑畫面量測腳本：390px 中英文浮層 `left >= 0 && right <= innerWidth`、開合前後卡片高度差 0、無橫向捲動；`expiryHalt` 情境截圖上沒有「已完成平倉並撤銷」卡。
+
 ### Task 8 `@inline`：測試網端到端
 
 **Files:** Create `tests/integration/test_agent_rotation_testnet.py`（`@pytest.mark.integration`，預設跳過；只用 `tests/integration/harness.py` 既有的 `new_wallet`／`faucet_wallet`／`fund`／`sweep`／`TESTNET_URL`，不得新增任何主網路徑）。
@@ -452,7 +484,8 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 | 5A | 完成（含主線程小修 R7） | `50f80d1`＋R7 修正 | 全套 4104 passed／ruff 乾淨／`killswitch.py` 對 main 只有新增 47 行、零刪除，`trip` 與既有 rearm 零改動／`loop.py`、`orders.py`、`positions.py` 零改動／主線程親做七個變異全被抓到（無遠期到期即解鎖、拿掉 is_tripped、收尾用錯 reason、忽略開關、unauthorized 也觸發、now 以秒傳入、rearm 不看 reason） |
 | 6 | 完成 | `66ff38e` | 全套 4143 passed／ruff 乾淨／`_resolve_agent`、`_agent_authz`、兩個端點已讀／主線程親做四個變異全被抓到（未上鏈就轉正、讀取失敗被快取、續簽忽略鏈上名字、續簽 payload 用了現有位址） |
 | 7 | 完成（含主線程補測試） | `dfa11cd`＋補測試 | `npm test` 86 檔 902 passed（基線 863）／`npm run typecheck` 無錯／元件與 diff 已讀／新增 CSS 無紅框無底色（`--neg` 只用在文字）／主線程親做八個變異：七個被抓到（拿掉 renewable 閘門、`known=false` 當成功、409 不重試、說明常開、標籤覆寫不看狀態、已到期不標 danger、expectedSigner 寫錯），一個存活（任何錯誤都重試）→ 補兩條測試後被抓到。**未做畫面實看**（截圖檢查排在 Task 9 之後） |
-| 8 | 未開始 | | |
+| 7B | 未開始（R11 追加） | | |
+| 8 | 完成 | `2755ee9` | 主線程親跑測試網：`uv run pytest tests/integration/test_agent_rotation_testnet.py -m integration -q` → 1 passed（76 秒）／測試檔已讀（8 步驟齊、只用測試網、`finally` 有 sweep）／主線程親做一個變異（`rebind_agent_signer` 改成不換＋拿掉 wallet 斷言）→ 在步驟 6 失敗「換簽章者後撤單未被交易所接受」，證明步驟 6 是真的寫入證據、E5 在測試網成立。builder 取捨（主線程認可）：步驟 2 用 SDK `Exchange.order` 直接掛單、不帶 builder（測試網未核准 builder 費率；只在測試檔內）；步驟 3 用 httpx 直送以讀到被拒字串。`AgentWatch` 建構子實際參數名是 `in_use_address`（plan 寫 `in_use`） |
 | 9 | 未開始 | | |
 | 10 | 未開始 | | |
 
@@ -469,6 +502,7 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 - **R8（T5A 回報，主線程認可）**：解鎖判準用「`authorized` 且剩餘 > 900 秒」而非「不在視窗內」（已過期的到期時刻不在視窗內，卻不是續簽的證據）；觸發只接受 `authorized`／`unknown`；`rearm_after_agent_renewal` 與既有兩條 rearm 一樣不檢查 ARM 的 `phase`；引擎的牆鐘集中在 `scripts/run_copytrade._now_s()`。觸發前另發一則 critical 預告。
 - **R9（T6 回報，主線程認可）**：預備位址已在鏈上但 `keysvc.promote` 失敗且確實沒轉正 → 回 `authorized: true`（到期資訊取自預備位址的鏈上登記）、DB 不動、下一次請求再試轉正——以鏈上為準（D4），引擎本來就能用預備檔（D8）；判成「已到期」會誤導客戶。`promote` 回錯誤後立刻重讀 `keysvc.address`，已等於預備位址就更新 DB。confirm 在 DB 無 agent 時回 409 `no_agent`。`status.agent` 鍵永遠存在（inactive 時為 null）。
 - **R10（T7 回報，主線程認可）**：(a) `api.test.ts` 的手寫函式數 32→34（新增兩個續簽函式）。(b)「授權已到期」徽章用中性灰（`--text-dim`／`--inset`），不用琥珀或紅——到期的嚴重度由到期日那一列的文字顏色表達（2026-09-29 不放嚇人警示裁決）。(c) `StatusCard` 只在 `status.agent != null` 時掛 `AgentAuthRow`（舊後端、未啟用的帳號整列不出現）。(d) `loginAddress` 為空時按鈕 disabled。(e) confirm 的「5 次」＝含第一次共 5 次、間隔 2 秒；只有 409 `not_yet_onchain` 重試，其餘錯誤（502、409 `no_agent`）不重試、直接顯示中性的「確認中」（主線程補測試釘住）。(f) `retryDelayMs` 為測試用 prop。(g) 說明提示：滑鼠 hover、鍵盤 focus、點擊（觸控）三種開啟，Esc／移出／失焦／再點／點外部收起；說明元素 `position:absolute`＋`hidden`，不撐開版面。
+- **R11（主線程畫面實看，2026-12-24；plan 原本的缺口）**：D11 只處理了徽章標籤，沒有盤點「kill switch 上鎖後畫面上還有哪些東西會跟著出現」。實看發現 U5 平倉後儀表板會顯示「已完成平倉並撤銷…不會自動恢復…去 HL 移除 API wallet」、設定頁會顯示「被風控停止＋leader 已被下架」，都與事實相反；另外說明浮層在手機寬度超出螢幕。裁決：追加 Task 7B。熔斷原因取自心跳既有的 `risk.halt.reason`（不改心跳）；儀表板 `status` 多一個只有 `"agent_expiry"`／`None` 兩值的 `halt_reason`；此原因下不顯示指引卡、改顯示一行中性說明；設定頁改為中性提示＋導回儀表板。新增的一行說明只在「因授權到期而停跟」的狀態下出現，平常不佔版面（U6 的 hover 說明不變）。其他 reason 的既有呈現一律不動（含「回撤熔斷也顯示平倉並撤銷指引卡」這個既有現象——不在本 plan 範圍，回報使用者）。
 
 ### Task 7 用的 API 介面（T6 實作結果，主線程已讀過程式核對）
 
