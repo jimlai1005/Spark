@@ -18,6 +18,14 @@ const submitToHl = vi.fn();
 const postAgentRenewalPayload = vi.fn();
 const postAgentRenewalConfirm = vi.fn();
 let chainIdMock: number | undefined = 42161;
+let walletStatusMock: "connected" | "disconnected" | "connecting" | "reconnecting" = "connected";
+const loginStart = vi.fn();
+const loginChoose = vi.fn();
+const loginCancelPicker = vi.fn();
+const CANDIDATES = [{ id: "a", name: "Wallet A" }, { id: "b", name: "Wallet B" }];
+const loginMock: {
+  phase: "idle" | "connecting" | "signing"; error: string | null; pickerOpen: boolean;
+} = { phase: "idle", error: null, pickerOpen: false };
 
 vi.mock("@/lib/useSignTypedData", () => ({
   useSignTypedData: () => ({
@@ -25,6 +33,29 @@ vi.mock("@/lib/useSignTypedData", () => ({
     chainId: chainIdMock,
     ready: true,
   }),
+}));
+vi.mock("wagmi", () => ({ useAccount: () => ({ status: walletStatusMock }) }));
+vi.mock("@/lib/useWalletLogin", () => ({
+  useWalletLogin: () => ({
+    ...loginMock,
+    candidates: CANDIDATES,
+    start: (...a: unknown[]) => loginStart(...a),
+    choose: (...a: unknown[]) => loginChoose(...a),
+    cancelPicker: (...a: unknown[]) => loginCancelPicker(...a),
+  }),
+}));
+vi.mock("@/components/WalletPicker", () => ({
+  WalletPicker: (p: {
+    candidates: readonly { id: string; name: string }[]; busy?: boolean;
+    onPick: (c: { id: string; name: string }) => void; onCancel: () => void;
+  }) => (
+    <div data-testid="wallet-picker" data-busy={String(Boolean(p.busy))}>
+      {p.candidates.map((cn) => (
+        <button key={cn.id} type="button" onClick={() => p.onPick(cn)}>{`pick-${cn.id}`}</button>
+      ))}
+      <button type="button" onClick={p.onCancel}>picker-cancel</button>
+    </div>
+  ),
 }));
 vi.mock("@/lib/hl", async (importOriginal) => ({
   ...(await importOriginal<object>()),
@@ -78,6 +109,10 @@ beforeEach(() => {
   vi.clearAllMocks();
   calls.length = 0;
   chainIdMock = 42161;
+  walletStatusMock = "connected";
+  loginMock.phase = "idle";
+  loginMock.error = null;
+  loginMock.pickerOpen = false;
   qc = new QueryClient();
   vi.spyOn(qc, "invalidateQueries").mockImplementation(async () => { calls.push("invalidate"); });
   postAgentRenewalPayload.mockImplementation(async () => {
@@ -464,5 +499,136 @@ describe("AgentAuthRow — 確認中慢速輪詢（G2）", () => {
       expect(cp.renewPending).not.toMatch(
         /儘速|立即|馬上|urgent|immediately|as soon as possible/i);
     }
+  });
+});
+
+describe("AgentAuthRow — 錢包未連接時的重新連接（裁決 R20，Task 10-fix4）", () => {
+  const badGateway = () => new ApiError("upstream", "bad gateway", 502, "bad gateway");
+  const tree = (a: DashboardAgentAuthz, slowRetryDelayMs = 3_600_000) => (
+    <QueryClientProvider client={qc}>
+      <AgentAuthRow agent={a} loginAddress={LOGIN} retryDelayMs={1} slowRetryDelayMs={slowRetryDelayMs} />
+    </QueryClientProvider>
+  );
+  const disconnect = () => { walletStatusMock = "disconnected"; chainIdMock = undefined; };
+
+  it("(a) disconnected＋renewable：按鈕是「重新連接錢包」、可按；按下只呼叫 login.start", async () => {
+    disconnect();
+    renderRow(EXPIRED);
+    const btn = screen.getByRole("button", { name: c.reconnectBtn });
+    expect(btn).toBeEnabled();
+    expect(screen.queryByRole("button", { name: c.renewBtn })).toBeNull();
+    await userEvent.click(btn);
+    expect(loginStart).toHaveBeenCalledTimes(1);
+    expect(postAgentRenewalPayload).toHaveBeenCalledTimes(0);
+    expect(signRaw).toHaveBeenCalledTimes(0);
+    expect(submitToHl).toHaveBeenCalledTimes(0);
+  });
+
+  it.each(["reconnecting", "connecting"] as const)(
+    "(b) %s：維持「重新授權」disabled、不出現 reconnectBtn", (st) => {
+      walletStatusMock = st;
+      chainIdMock = undefined;
+      renderRow(EXPIRED);
+      expect(screen.getByRole("button", { name: c.renewBtn })).toBeDisabled();
+      expect(screen.queryByText(c.reconnectBtn)).toBeNull();
+    });
+
+  it("(c) disconnected → 連上後 rerender：變回「重新授權」可按；此時按下才走續簽（payload 1 次）", async () => {
+    disconnect();
+    const { rerender } = renderRow(EXPIRED);
+    expect(screen.getByRole("button", { name: c.reconnectBtn })).toBeEnabled();
+    walletStatusMock = "connected";
+    chainIdMock = 42161;
+    rerender(tree(EXPIRED));
+    const btn = screen.getByRole("button", { name: c.renewBtn });
+    expect(btn).toBeEnabled();
+    expect(screen.queryByText(c.reconnectBtn)).toBeNull();
+    expect(postAgentRenewalPayload).toHaveBeenCalledTimes(0);
+    await userEvent.click(btn);
+    expect(await screen.findByText(c.renewDone)).toBeInTheDocument();
+    expect(postAgentRenewalPayload).toHaveBeenCalledTimes(1);
+    expect(loginStart).toHaveBeenCalledTimes(0);
+  });
+
+  it("(d) login.pickerOpen → 渲染 WalletPicker；onPick→login.choose、onCancel→login.cancelPicker", async () => {
+    disconnect();
+    loginMock.pickerOpen = true;
+    renderRow(EXPIRED);
+    expect(screen.getByTestId("wallet-picker")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "pick-a" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "pick-b" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "pick-b" }));
+    expect(loginChoose).toHaveBeenCalledTimes(1);
+    expect(loginChoose).toHaveBeenCalledWith(CANDIDATES[1]);
+    await userEvent.click(screen.getByRole("button", { name: "picker-cancel" }));
+    expect(loginCancelPicker).toHaveBeenCalledTimes(1);
+  });
+
+  it("(d2) pickerOpen 為 false → 沒有 WalletPicker", () => {
+    disconnect();
+    renderRow(EXPIRED);
+    expect(screen.queryByTestId("wallet-picker")).toBeNull();
+  });
+
+  it("(e) login.error 有值 → 以 role=status 顯示；為 null 時不顯示", () => {
+    disconnect();
+    loginMock.error = "連線失敗，請再試一次";
+    renderRow(EXPIRED);
+    expect(screen.getByRole("status")).toHaveTextContent("連線失敗，請再試一次");
+  });
+
+  it("(e2) login.error 為 null → 沒有 status 區塊", () => {
+    disconnect();
+    renderRow(EXPIRED);
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it.each(["connecting", "signing"] as const)(
+    "(f) login.phase=%s → reconnectBtn disabled", (ph) => {
+      disconnect();
+      loginMock.phase = ph;
+      renderRow(EXPIRED);
+      expect(screen.getByRole("button", { name: c.reconnectBtn })).toBeDisabled();
+    });
+
+  it("(f2) loginAddress 為空 → reconnectBtn disabled", () => {
+    disconnect();
+    render(
+      <QueryClientProvider client={qc}>
+        <AgentAuthRow agent={EXPIRED} loginAddress="" />
+      </QueryClientProvider>,
+    );
+    expect(screen.getByRole("button", { name: c.reconnectBtn })).toBeDisabled();
+  });
+
+  it.each([
+    ["renewable:false", agent({ renewable: false })],
+    ["known:false", { known: false, authorized: null, valid_until: null, days_left: null, renewable: true } as DashboardAgentAuthz],
+  ])("(g) disconnected 但 %s → 沒有任何按鈕", (_n, a) => {
+    disconnect();
+    renderRow(a);
+    expect(screen.queryByRole("button", { name: c.reconnectBtn })).toBeNull();
+    expect(screen.queryByRole("button", { name: c.renewBtn })).toBeNull();
+    expect(screen.queryByRole("button", { name: c.renewBusy })).toBeNull();
+  });
+
+  it("(h) 確認中途錢包變 disconnected → 按鈕仍 disabled、文字不變、輪詢照常打 confirm", async () => {
+    postAgentRenewalConfirm.mockRejectedValue(badGateway());
+    const { rerender } = renderRow(EXPIRED, { slowRetryDelayMs: 20 });
+    await userEvent.click(screen.getByRole("button", { name: c.renewBtn }));
+    expect(await screen.findByText(c.renewConfirming)).toBeInTheDocument();
+    disconnect();
+    rerender(tree(EXPIRED, 20));
+    expect(screen.getByRole("button", { name: c.renewBtn })).toBeDisabled();
+    expect(screen.queryByText(c.reconnectBtn)).toBeNull();
+    const before = postAgentRenewalConfirm.mock.calls.length;
+    await waitFor(() => expect(postAgentRenewalConfirm.mock.calls.length).toBeGreaterThan(before));
+    expect(screen.getByRole("button", { name: c.renewBtn })).toBeDisabled();
+    expect(loginStart).toHaveBeenCalledTimes(0);
+  });
+
+  it("reconnectBtn 在 ZH／EN 的文案", () => {
+    expect(COPY.dashboard.status.reconnectBtn).toBe("重新連接錢包");
+    expect(COPY_EN.dashboard.status.reconnectBtn).toBe("Reconnect wallet");
   });
 });

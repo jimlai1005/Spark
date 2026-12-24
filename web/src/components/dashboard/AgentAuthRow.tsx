@@ -1,6 +1,8 @@
 "use client";
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
+import { useAccount } from "wagmi";
+import { WalletPicker } from "@/components/WalletPicker";
 import {
   ApiError, postAgentRenewalConfirm, postAgentRenewalPayload,
   type DashboardAgentAuthz,
@@ -9,6 +11,7 @@ import { runApprovalFlow, type ApprovalResult } from "@/lib/approvalFlow";
 import { useCopy } from "@/lib/lang";
 import { recoverSigner, submitToHl, type HlSubmitResult } from "@/lib/hl";
 import { useSignTypedData } from "@/lib/useSignTypedData";
+import { useWalletLogin } from "@/lib/useWalletLogin";
 import { InfoHint } from "./InfoHint";
 
 /** 剩餘天數 → 顏色層級（只用數字顏色表達，不加外框／背景；2026-09-29 裁決）。 */
@@ -72,7 +75,10 @@ export function AgentAuthRow({
   const COPY = useCopy();
   const c = COPY.dashboard.status;
   const queryClient = useQueryClient();
-  const { signRaw, chainId } = useSignTypedData();
+  const { signRaw, chainId, ready } = useSignTypedData();
+  const { status: walletStatus } = useAccount();
+  // server session 仍有效、只是瀏覽器錢包上鎖／未連接：只連錢包、不重簽（同 wizard/ReconnectGate）。
+  const login = useWalletLogin({ connectOnly: true });
   const [phase, setPhase] = useState<Phase>({ t: "idle" });
   // 卸載後必須停止輪詢（不再呼叫 confirm、不再 setState）。
   const aliveRef = useRef(true);
@@ -200,6 +206,10 @@ export function AgentAuthRow({
   // 確認中（含慢速輪詢期間）也不可再按：再按一次會備出新金鑰（撞 E7）。
   const lockButton = busy || phase.t === "confirming";
   const showButton = agent.known && agent.renewable;
+  const signable = ready && Boolean(chainId);
+  // 只在「錢包確定未連接」且不在簽名／確認流程中時，按鈕改為重新連接；
+  // connecting／reconnecting（頁面剛載入還原連線）維持原樣，避免文字閃動。
+  const needReconnect = !signable && walletStatus === "disconnected" && !lockButton;
 
   return (
     <div className="dash-agent-row">
@@ -211,13 +221,26 @@ export function AgentAuthRow({
           <button
             type="button"
             className={`btn dash-agent-btn ${agent.authorized === false ? "btn-primary" : "btn-secondary"}`}
-            disabled={!chainId || !loginAddress || lockButton}
-            onClick={() => void handleRenew()}
+            disabled={
+              needReconnect
+                ? !loginAddress || login.phase !== "idle"
+                : !signable || !loginAddress || lockButton
+            }
+            onClick={() => void (needReconnect ? login.start() : handleRenew())}
           >
-            {busy ? c.renewBusy : c.renewBtn}
+            {busy ? c.renewBusy : needReconnect ? c.reconnectBtn : c.renewBtn}
           </button>
         )}
       </div>
+      {login.error && <p className="dash-agent-note" role="status">{login.error}</p>}
+      {login.pickerOpen && (
+        <WalletPicker
+          candidates={login.candidates}
+          busy={login.phase !== "idle"}
+          onPick={(conn) => void login.choose(conn)}
+          onCancel={login.cancelPicker}
+        />
+      )}
       {phase.t === "done" && <p className="dash-agent-note" role="status">{c.renewDone}</p>}
       {phase.t === "confirming" && <p className="dash-agent-note" role="status">{c.renewConfirming}</p>}
       {phase.t === "pending" && <p className="dash-agent-note" role="status">{c.renewPending}</p>}
