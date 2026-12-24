@@ -785,3 +785,47 @@ def test_unauthorized_alert_resent_after_notifier_returned_false(env):
     env.clock.advance(CHECK_INTERVAL_S)
     w.tick()
     assert len(n.records) == 2   # 成功後 600 秒內不再送
+
+
+# ── plan 2026-12-24 T10-fix2 G5（S-2／R19）：從未成功前，讀取失敗不推進查核時鐘 ──
+
+def test_g5_n_first_reads_failing_retry_every_tick_then_back_to_600s(env):
+    """(n)：啟動後連續 3 次讀取失敗，3 次 tick（不 force、每輪 +60 秒）各查一次；第 4 次
+    成功；之後再失敗 → 回到 600 秒節奏（D10 不變）。"""
+    env.agents = RuntimeError("HL 429")
+    w = env.watch()
+    for i in range(3):
+        v = w.tick()                       # 不 force
+        assert v.status == "unknown"
+        assert env.q_calls == i + 1        # 每輪都查
+        env.clock.advance(60)
+    assert env.q_calls == 3
+    vu = NOW_MS + 100 * DAY_MS
+    env.agents = [ap(X, vu)]
+    v = w.tick()                           # 第 4 次：成功
+    assert env.q_calls == 4
+    assert v.status == "authorized"
+    # 成功過一次之後，失敗照舊走 600 秒
+    env.agents = RuntimeError("HL 429")
+    env.clock.advance(CHECK_INTERVAL_S)
+    w.tick()
+    assert env.q_calls == 5                # 600 秒到了 → 查（失敗）
+    for _ in range(5):
+        env.clock.advance(60)
+        w.tick()
+    assert env.q_calls == 5                # 600 秒內不再查
+    env.clock.advance(300)
+    w.tick()
+    assert env.q_calls == 6
+
+
+def test_g5_unknown_streak_and_sixth_warn_unchanged(env):
+    """`unknown_streak` 與「連續 6 次」warn 行為不變（不 force 也一樣）。"""
+    env.agents = RuntimeError("down")
+    w = env.watch()
+    for _ in range(UNKNOWN_WARN_AFTER + 2):
+        w.tick()
+        env.clock.advance(60)
+    assert env.q_calls == UNKNOWN_WARN_AFTER + 2
+    warns = env.levels("warn")
+    assert len(warns) == 1 and warns[0][3] == "agent_check_unknown"

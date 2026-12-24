@@ -1,6 +1,6 @@
 "use client";
 import { useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ApiError, postAgentRenewalConfirm, postAgentRenewalPayload,
   type DashboardAgentAuthz,
@@ -19,18 +19,40 @@ export function agentLevel(daysLeft: number | null): "ok" | "warn" | "danger" {
   return "ok";
 }
 
-/** 續簽確認的重試上限（含第一次）；409 `not_yet_onchain` 代表鏈上尚未看到新金鑰。 */
+/** 續簽確認的快速重試上限（含第一次）；409 `not_yet_onchain` 代表鏈上尚未看到新金鑰。 */
 const CONFIRM_ATTEMPTS = 5;
 const CONFIRM_RETRY_MS = 2000;
+/**
+ * 快速重試用完（或遇到其他錯誤）後的慢速輪詢（R17）：每 10 秒一次、最多 12 次（約 2 分鐘）。
+ * 畫面上「稍後會自動更新」這句話靠它成真——儀表板本身不輪詢。
+ */
+const SLOW_CONFIRM_ATTEMPTS = 12;
+const SLOW_CONFIRM_RETRY_MS = 10_000;
 
 type Phase =
   | { t: "idle" }
   | { t: "busy" }
   | { t: "done" }
   | { t: "confirming" }
+  | { t: "pending" }
   | { t: "error"; message: string; retrySubmit?: () => Promise<HlSubmitResult> };
 
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+/** 單次 confirm 的結果。ok＝鏈上確實讀到新授權；not_yet＝409 not_yet_onchain；
+ *  no_agent＝409 no_agent（不可能自行恢復）；other＝其他錯誤，或 200 但不是 known && authorized。 */
+type ConfirmOutcome = "ok" | "not_yet" | "no_agent" | "other";
+
+async function tryConfirm(): Promise<ConfirmOutcome> {
+  try {
+    const r = await postAgentRenewalConfirm();
+    return r.known === true && r.authorized === true ? "ok" : "other";
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 409) {
+      if (err.code === "not_yet_onchain") return "not_yet";
+      if (err.code === "no_agent") return "no_agent";
+    }
+    return "other";
+  }
+}
 
 /**
  * 策略狀態卡的「授權到期日」列（plan 2026-12-24 Task 7；U3／U5／U6）。
@@ -38,17 +60,38 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
  */
 export function AgentAuthRow({
   agent, loginAddress, retryDelayMs = CONFIRM_RETRY_MS,
+  slowRetryDelayMs = SLOW_CONFIRM_RETRY_MS,
 }: {
   agent: DashboardAgentAuthz | null | undefined;
   loginAddress: string;
   /** 測試用：confirm 409 重試的間隔（預設 2 秒）。 */
   retryDelayMs?: number;
+  /** 測試用：慢速輪詢 confirm 的間隔（預設 10 秒）。 */
+  slowRetryDelayMs?: number;
 }) {
   const COPY = useCopy();
   const c = COPY.dashboard.status;
   const queryClient = useQueryClient();
   const { signRaw, chainId } = useSignTypedData();
   const [phase, setPhase] = useState<Phase>({ t: "idle" });
+  // 卸載後必須停止輪詢（不再呼叫 confirm、不再 setState）。
+  const aliveRef = useRef(true);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      if (timerRef.current != null) clearTimeout(timerRef.current);
+      timerRef.current = null;
+    };
+  }, []);
+  const sleep = (ms: number) =>
+    new Promise<void>((resolve) => {
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null;
+        resolve();
+      }, ms);
+    });
 
   if (agent == null) return null;
 
@@ -65,31 +108,42 @@ export function AgentAuthRow({
 
   const refresh = () => queryClient.invalidateQueries({ queryKey: ["me-dashboard"] });
 
-  /** HL 已收下簽名之後：確認（409 重試）→ 刷新儀表板。只有鏈上確實讀到才算成功。 */
+  /**
+   * HL 已收下簽名之後：快速確認（409 重試）→ 慢速輪詢 → 刷新儀表板。
+   * 只有鏈上確實讀到（`known && authorized`）才算成功；任何錯誤都不算失敗，只是還沒確認。
+   */
   async function confirmAndRefresh() {
+    let outcome: ConfirmOutcome = "other";
     for (let attempt = 1; attempt <= CONFIRM_ATTEMPTS; attempt++) {
-      try {
-        const r = await postAgentRenewalConfirm();
-        if (r.known === true && r.authorized === true) {
-          setPhase({ t: "done" });
-        } else {
-          // 200 但鏈上讀不到（或仍未授權）：不算續簽成功。
-          setPhase({ t: "confirming" });
-        }
-        await refresh();
-        return;
-      } catch (err) {
-        const retryable = err instanceof ApiError && err.status === 409 && err.code === "not_yet_onchain";
-        if (retryable && attempt < CONFIRM_ATTEMPTS) {
-          await sleep(retryDelayMs);
-          continue;
-        }
-        break;
-      }
+      outcome = await tryConfirm();
+      if (!aliveRef.current) return;
+      if (outcome !== "not_yet" || attempt === CONFIRM_ATTEMPTS) break;
+      await sleep(retryDelayMs);
+      if (!aliveRef.current) return;
     }
-    // 五次仍未確認，或其他錯誤：簽名已送出，中性提示即可，儀表板輪詢會自行更新。
+    if (outcome === "ok") {
+      setPhase({ t: "done" });
+      void refresh();
+      return;
+    }
+    // 簽名已送出、鏈上尚未確認：中性提示，並在有限時間內慢速輪詢 confirm，
+    // 讓「稍後會自動更新」成真。按鈕在 confirming 期間 disabled（再按會備出新金鑰，撞 E7）。
     setPhase({ t: "confirming" });
-    await refresh();
+    void refresh();
+    for (let i = 0; i < SLOW_CONFIRM_ATTEMPTS; i++) {
+      await sleep(slowRetryDelayMs);
+      if (!aliveRef.current) return;
+      outcome = await tryConfirm();
+      if (!aliveRef.current) return;
+      if (outcome === "ok") {
+        setPhase({ t: "done" });
+        void refresh();
+        return;
+      }
+      if (outcome === "no_agent") break; // 不可能自行恢復：立即停止
+    }
+    setPhase({ t: "pending" });
+    void refresh();
   }
 
   async function handleRenew() {
@@ -137,6 +191,8 @@ export function AgentAuthRow({
   }
 
   const busy = phase.t === "busy";
+  // 確認中（含慢速輪詢期間）也不可再按：再按一次會備出新金鑰（撞 E7）。
+  const lockButton = busy || phase.t === "confirming";
   const showButton = agent.known && agent.renewable;
 
   return (
@@ -149,7 +205,7 @@ export function AgentAuthRow({
           <button
             type="button"
             className={`btn dash-agent-btn ${agent.authorized === false ? "btn-primary" : "btn-secondary"}`}
-            disabled={!chainId || !loginAddress || busy}
+            disabled={!chainId || !loginAddress || lockButton}
             onClick={() => void handleRenew()}
           >
             {busy ? c.renewBusy : c.renewBtn}
@@ -158,6 +214,7 @@ export function AgentAuthRow({
       </div>
       {phase.t === "done" && <p className="dash-agent-note" role="status">{c.renewDone}</p>}
       {phase.t === "confirming" && <p className="dash-agent-note" role="status">{c.renewConfirming}</p>}
+      {phase.t === "pending" && <p className="dash-agent-note" role="status">{c.renewPending}</p>}
       {phase.t === "error" && (
         <p className="dash-agent-note" role="status">
           {phase.message}

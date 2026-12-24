@@ -269,3 +269,52 @@ def test_agent_key_exists_at_every_step_of_promote(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "replace", spy_replace)
     ks.promote_staged("acct1", 1_800_000_000.0)
     assert checks == [("link", True), ("replace", True), ("after_replace", True)]
+
+
+# ── plan 2026-12-24 T10-fix2 G6（S-3）：寫入失敗不留空檔 ─────────────────────
+
+def _failing_write(monkeypatch):
+    def boom(fd, data):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(os, "write", boom)
+
+
+def test_stage_write_failure_removes_empty_file_and_allows_retry(tmp_path, monkeypatch):
+    ks = EnvFileKeyStore(tmp_path)
+    with monkeypatch.context() as m:
+        _failing_write(m)
+        with pytest.raises(OSError):
+            ks.stage_agent_key("acct1", _PK2)
+    assert not (tmp_path / "acct1" / "agent.next.key").exists()
+    ks.stage_agent_key("acct1", _PK2)                      # 之後可以成功
+    assert ks.get_staged_agent_signer("acct1").address == _ADDR2
+
+
+def test_import_write_failure_removes_empty_file(tmp_path, monkeypatch):
+    ks = EnvFileKeyStore(tmp_path)
+    with monkeypatch.context() as m:
+        _failing_write(m)
+        with pytest.raises(OSError):
+            ks.import_agent_key("acct1", _PK)
+    assert not (tmp_path / "acct1" / "agent.key").exists()
+    ks.import_agent_key("acct1", _PK)
+    assert ks.get_agent_signer("acct1").address == _ADDR
+
+
+def test_stage_failed_open_deletes_nothing(tmp_path, monkeypatch):
+    """`os.open` 自己失敗（檔案已存在）時，不得刪掉那個「不是本次建的」既有檔。"""
+    ks = EnvFileKeyStore(tmp_path)
+    ks.stage_agent_key("acct1", _PK2)
+    with pytest.raises(FileExistsError):
+        ks.stage_agent_key("acct1", _PK)
+    assert (tmp_path / "acct1" / "agent.next.key").exists()
+    assert ks.get_staged_agent_signer("acct1").address == _ADDR2
+
+
+def test_stage_write_failure_exception_has_no_key_material(tmp_path, monkeypatch):
+    ks = EnvFileKeyStore(tmp_path)
+    with monkeypatch.context() as m:
+        _failing_write(m)
+        with pytest.raises(OSError) as ei:
+            ks.stage_agent_key("acct1", _PK2)
+    assert _PK2[2:] not in str(ei.value) and _PK2 not in repr(ei.value)

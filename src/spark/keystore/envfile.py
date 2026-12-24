@@ -52,11 +52,22 @@ class EnvFileKeyStore(KeyStore):
         d.mkdir(parents=True, exist_ok=True)
         os.chmod(d, 0o700)
         path = path_of(account_id)
+        # `os.open` 自己失敗（含 FileExistsError）時什麼都不刪：那個檔不是本次建的。
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            os.write(fd, private_key.strip().encode())
-        finally:
-            os.close(fd)
+            try:
+                os.write(fd, private_key.strip().encode())
+            finally:
+                os.close(fd)
+        except BaseException:
+            # S-3：O_EXCL 保證這個檔是本次剛建出來的；寫入中途失敗（磁碟滿、I/O 錯誤）
+            # 若留著空檔，之後 stage／續簽一律 EEXIST 或讀出空金鑰而 502，要人工刪檔。
+            # 刪檔失敗不蓋掉原本的例外。
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            raise
         os.chmod(path, 0o600)
 
     def import_agent_key(self, account_id: str, private_key: str) -> None:

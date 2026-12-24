@@ -686,3 +686,61 @@ def test_f3_engine_expiry_comes_from_our_in_use_agent(world, monkeypatch, strang
     assert counts["trip"] == 0 and world.closes == [] and world.cancels == []
     assert not world.arm_path.exists()
     assert rep.tripped is False and world.live_cycles == 1
+
+
+# ── 10-fix2 G4（S-1）：run_cycle 拋例外時第二次判定也要跑 ───────────────────────
+
+def test_g4_second_judgement_runs_even_when_run_cycle_raises(world):
+    """別種鎖在 `run_cycle` 內被解開（模擬 auto_rearm）、之後同一輪拋例外：該輪結束時鎖已是
+    `agent_expiry`（平倉＋撤單真的發生），且例外照樣傳到原本的處理路徑。"""
+    world.list_agents(world.active, vu_ms=world.vu_ms(600))
+    arm = _write_cooled_down_drawdown_arm(world.state_root)
+    world.start()
+    calls = {"n": 0}
+
+    def _run_cycle_then_boom(adapter, ex, settings, notifier, state, root):
+        calls["n"] += 1
+        arm.unlink()                       # 模擬 run_cycle 內 auto_rearm 解開別種鎖
+        raise RuntimeError("run_cycle exploded after rearm")
+
+    world.monkeypatch.setattr(rc, "run_cycle", _run_cycle_then_boom)
+    with pytest.raises(RuntimeError, match="exploded after rearm"):
+        world.run()
+    assert calls["n"] == 1
+    assert arm.exists() and world.arm()["reason"] == "agent_expiry"
+    assert len(world.cancels) == 2 and len(world.closes) == 1
+
+
+def test_g4_run_cycle_exception_still_publishes_error_heartbeat_path(world):
+    """例外往外傳的行為不變：沒有鎖要處理（視窗外）時，原例外原樣離開 `cycle()`。"""
+    world.list_agents(world.active, vu_ms=world.vu_ms(901))
+    world.start()
+
+    def _boom(*a, **k):
+        raise ValueError("plain failure")
+
+    world.monkeypatch.setattr(rc, "run_cycle", _boom)
+    with pytest.raises(ValueError, match="plain failure"):
+        world.run()
+    _assert_no_actions(world)
+
+
+# ── 10-fix2 G5(o)（S-2／R19）：到期前 9 分鐘重啟、第一次讀取失敗 ───────────────────
+
+def test_g5_o_restart_inside_last_10_min_first_read_fails_flattens_on_second_cycle(world):
+    vu = world.vu_ms(0) + 540_000                              # 重啟時距到期 9 分鐘
+    world.list_agents(world.active, vu_ms=vu)
+    world.agents_error = RuntimeError("HL info 429")           # 第一次讀取失敗
+    world.at(540, vu)
+    world.start()
+    world.run()
+    assert world.adapter.calls["query_agents"] != []
+    assert not world.arm_path.exists()                         # 讀不到＝不知道到期時刻，不動
+    _assert_no_actions(world)
+    n_queries = len(world.adapter.calls["query_agents"])
+    world.agents_error = None                                  # 第二輪（+60 秒）成功
+    world.now += 60
+    world.run()
+    assert len(world.adapter.calls["query_agents"]) == n_queries + 1   # 沒有等 600 秒
+    assert world.arm_path.exists() and world.arm()["reason"] == "agent_expiry"
+    assert len(world.cancels) == 2 and len(world.closes) == 1

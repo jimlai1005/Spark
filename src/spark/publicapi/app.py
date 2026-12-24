@@ -4674,6 +4674,13 @@ def create_app(cfg: ApiConfig, store: ApiStore, keysvc, hl, now_fn=time.time,
         with _agent_authz_lock:
             _agent_authz_cache[account_id] = (now_fn(), result)
 
+    def _agent_cache_drop(account_id: str) -> None:
+        # R17：刪除快取的唯一入口。只「不寫」不夠——續簽進行中，舊項目（payload 當時
+        # 或上一次讀取留下的「續簽前狀態」）若留在 TTL 內，客戶剛簽完會看到「已到期」
+        # 或「剩 4 天」最多 300 秒，而且前端照畫面再按一次會被交易所拒絕。
+        with _agent_authz_lock:
+            _agent_authz_cache.pop(account_id, None)
+
     def _agent_authz(address: str, account_id: str, *, fresh: bool = False) -> dict | None:
         """儀表板／confirm 用：回 `{known, authorized, valid_until, days_left, renewable}`；
         DB 無 agent → None。300 秒行程內快取（鍵＝account_id）；`fresh=True` 略過並覆寫。
@@ -4689,10 +4696,15 @@ def create_app(cfg: ApiConfig, store: ApiStore, keysvc, hl, now_fn=time.time,
             agents = hl.agents(address)
         except Exception as e:  # noqa: BLE001 — D5/R2：任何讀取失敗都是 unknown
             logger.error("extraAgents 讀取失敗 account=%s: %s", account_id, e)
+            # R17：看不清現況時不能留著舊快取（它描述的可能是續簽前的狀態）。
+            _agent_cache_drop(account_id)
             return dict(_AGENT_UNKNOWN)
         result = _resolve_agent(account_id, agents)
         if result is not None:
-            _agent_cache_put(account_id, result)
+            if result.get("known") is True:
+                _agent_cache_put(account_id, result)
+            else:
+                _agent_cache_drop(account_id)
         return dict(result) if result is not None else None
 
     @app.get("/api/me/dashboard")
@@ -4804,8 +4816,11 @@ def create_app(cfg: ApiConfig, store: ApiStore, keysvc, hl, now_fn=time.time,
             if result.get("known") is not True:
                 # R13：金鑰服務讀不到、看不清現況——不備金鑰、不叫客戶簽東西（預備金鑰若
                 # 其實已上鏈，再簽同一把會被 HL 拒，E4）。
+                _agent_cache_drop(account_id)
                 raise HTTPException(status_code=502, detail="金鑰服務暫時不可用")
-            _agent_cache_put(account_id, result)
+        # R17：客戶接著就要改變鏈上狀態，這一刻的狀態不值得記 300 秒——一律刪除、
+        # 不寫入（續簽完成後第一次讀取必須看到新狀態）。
+        _agent_cache_drop(account_id)
         current = store.get_agent_address(account_id)  # 自癒／轉正之後的位址
         try:
             new_addr = normalize_address(keysvc.stage(account_id))
@@ -4835,8 +4850,11 @@ def create_app(cfg: ApiConfig, store: ApiStore, keysvc, hl, now_fn=time.time,
             staged = keysvc.staged_address(account_id)
         except (KeysvcError, OSError) as e:
             logger.error("keysvc staged_address 失敗 account=%s: %s", account_id, e)
+            # R17：上面 fresh 呼叫可能剛把「尚未上鏈」的舊狀態寫進快取。
+            _agent_cache_drop(account_id)
             raise HTTPException(status_code=502, detail="金鑰服務暫時不可用") from e
         if staged is not None:
+            _agent_cache_drop(account_id)  # R17：同上，409 時不留舊狀態
             raise HTTPException(status_code=409, detail={
                 "code": "not_yet_onchain",
                 "message": "新授權尚未在鏈上生效（或轉正未完成），請稍後再試"})

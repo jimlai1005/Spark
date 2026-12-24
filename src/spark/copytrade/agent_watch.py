@@ -289,6 +289,7 @@ class AgentWatch:
                             staged_mtime_s=staged_mtime, known_valid_until_ms=known_vu):
             return self._current_view()
 
+        prev_last_check_s = self._last_check_s
         self._last_check_s = now_s
         self._last_sig = sig
 
@@ -305,6 +306,12 @@ class AgentWatch:
                       staged_file=self._address_of(staged_signer))
 
         if view.status == "unknown":
+            if self._known is None:
+                # R19／S-2：本進程從未成功讀到鏈上之前，讀取失敗不算一次查核——
+                # 還原成呼叫前的值（None），下一輪必查。否則崩潰後自動重啟若落在
+                # 到期前約 10 分鐘內，一次暫時性讀取失敗就讓 U5 平倉完全失效。
+                # 成功過一次之後，失敗照舊走 CHECK_INTERVAL_S（D10 不變）。
+                self._last_check_s = prev_last_check_s
             return self._on_unknown()
 
         self._state.unknown_streak = 0

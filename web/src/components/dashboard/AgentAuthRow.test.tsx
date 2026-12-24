@@ -56,10 +56,20 @@ const EXPIRED: DashboardAgentAuthz = {
 const notYet = () => new ApiError("client", "not yet", 409, "not yet", undefined, "not_yet_onchain");
 
 let qc: QueryClient;
-function renderRow(a: DashboardAgentAuthz | null | undefined, opts: { retryDelayMs?: number } = {}) {
+// 慢速輪詢間隔預設給一個大值：既有測試只關心快速階段，不讓慢速輪詢在測試期間發生
+// （卸載時計時器會被清掉）；慢速輪詢的測試明確傳小值。
+function renderRow(
+  a: DashboardAgentAuthz | null | undefined,
+  opts: { retryDelayMs?: number; slowRetryDelayMs?: number } = {},
+) {
   return render(
     <QueryClientProvider client={qc}>
-      <AgentAuthRow agent={a} loginAddress={LOGIN} retryDelayMs={opts.retryDelayMs ?? 1} />
+      <AgentAuthRow
+        agent={a}
+        loginAddress={LOGIN}
+        retryDelayMs={opts.retryDelayMs ?? 1}
+        slowRetryDelayMs={opts.slowRetryDelayMs ?? 3_600_000}
+      />
     </QueryClientProvider>,
   );
 }
@@ -153,10 +163,12 @@ describe("AgentAuthRow — 顯示", () => {
     const keys = [
       "authExpiryLabel", "authExpired", "renewBtn", "renewBusy", "renewConfirming",
       "renewDone", "stateAuthExpired", "authExpiryHintLabel", "authExpiryHint",
+      "renewPending",
     ] as const;
     for (const k of keys) {
-      expect(c[k]).not.toMatch(/請儘速|嚴重|立即|警告/);
-      expect(COPY_EN.dashboard.status[k]).not.toMatch(/urgent|severe|immediately|warning|asap/i);
+      expect(c[k]).not.toMatch(/請儘速|儘速|嚴重|立即|馬上|警告/);
+      expect(COPY_EN.dashboard.status[k]).not.toMatch(
+        /urgent|severe|immediately|warning|asap|as soon as possible/i);
     }
   });
 });
@@ -337,5 +349,113 @@ describe("AgentAuthRow — 一鍵重新授權", () => {
     expect(busy).toBeDisabled();
     release("0xsig");
     expect(await screen.findByText(c.renewDone)).toBeInTheDocument();
+  });
+});
+
+// ── plan 2026-12-24 T10-fix2 G2（R17）：確認中改為慢速輪詢，「稍後會自動更新」要成真 ──────
+describe("AgentAuthRow — 確認中慢速輪詢（G2）", () => {
+  const click = () => userEvent.click(screen.getByRole("button", { name: c.renewBtn }));
+  const badGateway = () => new ApiError("upstream", "bad gateway", 502, "bad gateway");
+  const noAgent = () => new ApiError("client", "no agent", 409, "no agent", undefined, "no_agent");
+
+  it("(f) 快速階段 5 次 409 後，慢速第 2 次成功 → renewDone、confirm 共 7 次、最後有 invalidate", async () => {
+    for (let i = 0; i < 6; i++) postAgentRenewalConfirm.mockRejectedValueOnce(notYet());
+    postAgentRenewalConfirm.mockResolvedValueOnce(agent({ days_left: 179 }));
+    renderRow(EXPIRED, { slowRetryDelayMs: 1 });
+    await click();
+    expect(await screen.findByText(c.renewDone)).toBeInTheDocument();
+    expect(postAgentRenewalConfirm).toHaveBeenCalledTimes(7);
+    expect(calls.at(-1)).toBe("invalidate");
+    expect(screen.queryByText(c.renewConfirming)).toBeNull();
+    expect(screen.queryByText(c.renewPending)).toBeNull();
+  });
+
+  it("(g) 快速階段 502 → 進慢速、第 1 次成功 → renewDone", async () => {
+    postAgentRenewalConfirm.mockRejectedValueOnce(badGateway());
+    postAgentRenewalConfirm.mockResolvedValueOnce(agent({ days_left: 179 }));
+    renderRow(EXPIRED, { slowRetryDelayMs: 1 });
+    await click();
+    expect(await screen.findByText(c.renewDone)).toBeInTheDocument();
+    expect(postAgentRenewalConfirm).toHaveBeenCalledTimes(2);
+    expect(calls.at(-1)).toBe("invalidate");
+  });
+
+  it("(h) 慢速 12 次全 409 → renewPending、不顯示 renewDone、confirm 共 17 次、按鈕可按、再 invalidate", async () => {
+    postAgentRenewalConfirm.mockRejectedValue(notYet());
+    renderRow(EXPIRED, { slowRetryDelayMs: 1 });
+    await click();
+    expect(await screen.findByText(c.renewPending)).toBeInTheDocument();
+    expect(postAgentRenewalConfirm).toHaveBeenCalledTimes(17);
+    expect(screen.queryByText(c.renewDone)).toBeNull();
+    expect(screen.queryByText(c.renewConfirming)).toBeNull();
+    expect(screen.getByRole("button", { name: c.renewBtn })).toBeEnabled();
+    expect(calls.at(-1)).toBe("invalidate");
+    // 進入確認中一次、用完再一次
+    expect(calls.filter((x) => x === "invalidate")).toHaveLength(2);
+  });
+
+  it("(i) 確認中（慢速輪詢期間）按鈕 disabled；簽署中也 disabled", async () => {
+    postAgentRenewalConfirm.mockRejectedValue(badGateway());
+    renderRow(EXPIRED, { slowRetryDelayMs: 3_600_000 });
+    await click();
+    expect(await screen.findByText(c.renewConfirming)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: c.renewBtn })).toBeDisabled();
+  });
+
+  it("(j) 慢速期間卸載 → 之後 confirm 呼叫數不再增加", async () => {
+    postAgentRenewalConfirm.mockRejectedValue(badGateway());
+    const { unmount } = renderRow(EXPIRED, { slowRetryDelayMs: 20 });
+    await click();
+    expect(await screen.findByText(c.renewConfirming)).toBeInTheDocument();
+    unmount();
+    const n = postAgentRenewalConfirm.mock.calls.length;
+    await new Promise((r) => setTimeout(r, 200)); // 足夠慢速輪詢再跑好幾次（若沒停）
+    expect(postAgentRenewalConfirm.mock.calls.length).toBe(n);
+  });
+
+  it("(j2) 慢速輪詢中的 confirm 還在飛行時卸載 → 它回來之後不再排下一次、不再呼叫", async () => {
+    let release: (e: unknown) => void = () => undefined;
+    postAgentRenewalConfirm.mockRejectedValueOnce(badGateway());
+    postAgentRenewalConfirm.mockImplementationOnce(
+      () => new Promise((_res, rej) => { release = rej; }));
+    postAgentRenewalConfirm.mockRejectedValue(notYet());
+    const { unmount } = renderRow(EXPIRED, { slowRetryDelayMs: 20 });
+    await click();
+    await waitFor(() => expect(postAgentRenewalConfirm).toHaveBeenCalledTimes(2)); // 慢速第 1 次在飛
+    unmount();
+    release(notYet());
+    await new Promise((r) => setTimeout(r, 200));
+    expect(postAgentRenewalConfirm).toHaveBeenCalledTimes(2);
+  });
+
+  it("(k) 慢速遇 409 no_agent → 立即停止、renewPending", async () => {
+    postAgentRenewalConfirm.mockRejectedValueOnce(badGateway());
+    postAgentRenewalConfirm.mockRejectedValue(noAgent());
+    renderRow(EXPIRED, { slowRetryDelayMs: 1 });
+    await click();
+    expect(await screen.findByText(c.renewPending)).toBeInTheDocument();
+    expect(postAgentRenewalConfirm).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText(c.renewDone)).toBeNull();
+  });
+
+  it("(l) 200 但 known=false → 繼續輪詢（不顯示成功），之後 known && authorized 才成功", async () => {
+    const unknown = { known: false, authorized: null, valid_until: null, days_left: null, renewable: false };
+    postAgentRenewalConfirm
+      .mockResolvedValueOnce(unknown)   // 快速階段第 1 次：不算成功、進慢速
+      .mockResolvedValueOnce(unknown)
+      .mockResolvedValueOnce({ ...agent(), authorized: false })   // 已知但仍未授權：同樣繼續
+      .mockResolvedValueOnce(agent({ days_left: 179 }));
+    renderRow(EXPIRED, { slowRetryDelayMs: 1 });
+    await click();
+    expect(await screen.findByText(c.renewDone)).toBeInTheDocument();
+    expect(postAgentRenewalConfirm).toHaveBeenCalledTimes(4);
+  });
+
+  it("確認中的說明文案在 ZH／EN 都有 renewPending，且不含急迫用語", () => {
+    for (const cp of [COPY.dashboard.status, COPY_EN.dashboard.status]) {
+      expect(cp.renewPending).toBeTruthy();
+      expect(cp.renewPending).not.toMatch(
+        /儘速|立即|馬上|urgent|immediately|as soon as possible/i);
+    }
   });
 });

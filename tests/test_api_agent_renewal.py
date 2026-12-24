@@ -778,3 +778,199 @@ def test_f3_api_days_left_comes_from_our_agent_not_a_strangers(tmp_path, strange
     assert a["days_left"] == 100
     assert a["valid_until"] == _vu(NOW_MS + 100 * DAY_MS)
     assert a["renewable"] is False
+
+
+# ------------------------------------------ 10-fix2 G1（R17）：續簽進行中不得留著舊快取
+# 注意：這一組**不得**用把時鐘推過 300 秒的方式繞開快取（那正是第一輪新測試漏掉
+# W-A 的原因）。
+
+def _before_renewal(tmp_path, *, expired: bool):
+    e = _setup(tmp_path, activated=True, days_left=5)
+    if expired:
+        e["hl"].agents[e["wallet_key"]] = []          # E10：到期後清單為空
+    return e
+
+
+def _dash_agent(e):
+    return e["client"].get("/api/me/dashboard").json()["status"]["agent"]
+
+
+@pytest.mark.parametrize("expired", [True, False], ids=["expired", "five_days_left"])
+@pytest.mark.parametrize("dashboard_between", [False, True],
+                         ids=["payload_then_confirm", "dashboard_read_in_between"])
+def test_g1_a_b_confirm_unknown_leaves_no_pre_renewal_cache(tmp_path, expired,
+                                                            dashboard_between):
+    """(a)(b)：客戶簽完、confirm 那一刻金鑰服務讀不到（502）；恢復後 +5 秒的 dashboard
+    必須看到新狀態（authorized True、days_left 179），不是續簽前的「已到期／剩 4 天」。"""
+    e = _before_renewal(tmp_path, expired=expired)
+    c = e["client"]
+    y = c.post("/api/me/agent/renewal/payload",
+               json={"chain_id": 421614}).json()["agent_address"].lower()
+    if dashboard_between:
+        # 客戶簽名期間別的讀取（例如重新整理）把續簽前狀態寫進快取
+        e["clock"].t += 10
+        before = _dash_agent(e)
+        assert before["known"] is True
+        assert before["authorized"] is (not expired)
+    _put_onchain(e, y)                        # 簽完、Y 上鏈取代 X
+    e["clock"].t += 20
+    e["keysvc"].address_fail = OSError("socket gone")
+    e["keysvc"].staged_fail = OSError("socket gone")
+    r = c.post("/api/me/agent/renewal/confirm")
+    assert r.status_code == 502
+    e["keysvc"].address_fail = None           # 5 秒後恢復
+    e["keysvc"].staged_fail = None
+    e["clock"].t += 5
+    a = _dash_agent(e)
+    assert a["known"] is True and a["authorized"] is True
+    assert a["days_left"] == 179
+    assert a["renewable"] is False
+    assert e["keysvc"].promote_calls == [e["account_id"]]
+
+
+def test_g1_a_hl_read_failure_at_confirm_also_clears_cache(tmp_path):
+    """confirm 那一刻是 HL info 讀不到（不是金鑰服務）：同樣不得留著舊快取。"""
+    e = _before_renewal(tmp_path, expired=True)
+    c = e["client"]
+    y = c.post("/api/me/agent/renewal/payload",
+               json={"chain_id": 421614}).json()["agent_address"].lower()
+    e["clock"].t += 10
+    assert _dash_agent(e)["authorized"] is False        # 快取寫入續簽前狀態
+    _put_onchain(e, y)
+    e["hl"].agents_error = RuntimeError("HL 429")
+    assert c.post("/api/me/agent/renewal/confirm").status_code == 409  # 預備檔仍在
+    e["hl"].agents_error = None
+    e["clock"].t += 5
+    a = _dash_agent(e)
+    assert a["known"] is True and a["authorized"] is True and a["days_left"] == 179
+
+
+def test_g1_c_confirm_409_not_yet_onchain_leaves_no_cache(tmp_path):
+    """(c)：payload 之後、confirm 之前新位址還沒上鏈 → confirm 409；新位址上鏈、+5 秒 →
+    dashboard（非 fresh）authorized True（由 dashboard 路徑轉正）。"""
+    e = _before_renewal(tmp_path, expired=False)
+    c = e["client"]
+    y = c.post("/api/me/agent/renewal/payload",
+               json={"chain_id": 421614}).json()["agent_address"].lower()
+    e["clock"].t += 3
+    r = c.post("/api/me/agent/renewal/confirm")
+    assert r.status_code == 409
+    assert r.json()["detail"]["code"] == "not_yet_onchain"
+    assert e["keysvc"].promote_calls == []
+    _put_onchain(e, y)
+    e["clock"].t += 5
+    a = _dash_agent(e)
+    assert a["known"] is True and a["authorized"] is True
+    assert a["days_left"] == 179
+    assert e["keysvc"].promote_calls == [e["account_id"]]     # dashboard 路徑轉正
+    assert e["store"].get_agent_address(e["account_id"]) == y
+
+
+def test_g1_confirm_keysvc_staged_read_failure_502_leaves_no_cache(tmp_path):
+    """confirm 在 `_agent_authz` 之後讀 staged_address 失敗（502）：fresh 呼叫剛寫進的
+    （續簽前）狀態也要刪。"""
+    e = _before_renewal(tmp_path, expired=False)
+    c = e["client"]
+    y = c.post("/api/me/agent/renewal/payload",
+               json={"chain_id": 421614}).json()["agent_address"].lower()
+    # Y 尚未上鏈、舊代理 X 仍在鏈上：confirm 的 fresh 解析得到「X 有效、剩 5 天」並寫快取，
+    # 隨後 confirm 自己讀 staged_address 失敗 → 502。
+    e["keysvc"].staged_fail = OSError("socket gone")
+    assert c.post("/api/me/agent/renewal/confirm").status_code == 502
+    e["keysvc"].staged_fail = None
+    _put_onchain(e, y)
+    e["clock"].t += 5
+    a = _dash_agent(e)
+    assert a["authorized"] is True and a["days_left"] == 179
+
+
+def test_g1_d_payload_never_writes_cache(tmp_path):
+    """(d)：payload 不寫快取——payload 之後直接改鏈上清單、+5 秒 dashboard 反映新清單。"""
+    e = _before_renewal(tmp_path, expired=False)
+    c = e["client"]
+    y = c.post("/api/me/agent/renewal/payload",
+               json={"chain_id": 421614}).json()["agent_address"].lower()
+    calls = e["hl"].agents_calls
+    _put_onchain(e, y)
+    e["clock"].t += 5
+    a = _dash_agent(e)
+    assert e["hl"].agents_calls == calls + 1        # 沒有命中 payload 留下的快取
+    assert a["authorized"] is True and a["days_left"] == 179
+
+
+def test_g1_payload_drops_existing_cache(tmp_path):
+    """payload 一律刪掉既有快取（不只是不寫）。"""
+    e = _before_renewal(tmp_path, expired=False)
+    assert _dash_agent(e)["days_left"] == 5            # 寫入快取
+    e["client"].post("/api/me/agent/renewal/payload", json={"chain_id": 421614})
+    calls = e["hl"].agents_calls
+    _dash_agent(e)
+    assert e["hl"].agents_calls == calls + 1
+
+
+def test_g1_unknown_result_drops_existing_cache(tmp_path):
+    """`_agent_authz`：結果不是 known → 刪掉既有快取項目（不只是不寫）。fresh 路徑
+    （confirm）讀不到時，之後 TTL 內的 dashboard 必須重查而不是吃舊值。"""
+    e = _before_renewal(tmp_path, expired=False)
+    assert _dash_agent(e)["days_left"] == 5            # 快取＝續簽前狀態
+    e["hl"].agents_error = RuntimeError("HL 429")
+    e["client"].post("/api/me/agent/renewal/confirm")  # fresh、讀不到
+    e["hl"].agents_error = None
+    calls = e["hl"].agents_calls
+    _dash_agent(e)
+    assert e["hl"].agents_calls == calls + 1
+
+
+def test_g1_e_no_renewal_action_cache_still_works(tmp_path):
+    """(e)：沒有續簽動作時，300 秒內第二次 dashboard 仍不再呼叫 hl.agents。"""
+    e = _setup(tmp_path, activated=True)
+    _dash_agent(e)
+    n = e["hl"].agents_calls
+    e["clock"].t += 100
+    _dash_agent(e)
+    assert e["hl"].agents_calls == n
+
+
+# ------------------------------------------ 10-fix2 G7（S-4）
+
+def test_g7_promote_fails_then_keysvc_address_fails_keeps_db_address(tmp_path):
+    """promote 失敗、隨後 `keysvc.address` 也失敗：DB 的 agent_address 不變（不得被寫成
+    None）、回 authorized True。"""
+    e = _setup(tmp_path, activated=True)
+    old = e["agent"]
+    staged = e["keysvc"].stage(e["account_id"])
+    _put_onchain(e, staged)
+    e["keysvc"].promote_fail = OSError("socket gone")
+    real_address = e["keysvc"].address
+
+    def address(account_id):
+        # 第一次（resolve 步驟 2）正常（＝舊位址）；promote 失敗後的重讀失敗
+        if e["keysvc"].promote_calls:
+            raise OSError("socket gone")
+        return real_address(account_id)
+
+    e["keysvc"].address = address
+    r = e["client"].get("/api/me/dashboard")
+    assert r.status_code == 200
+    a = r.json()["status"]["agent"]
+    assert a["known"] is True and a["authorized"] is True
+    assert e["keysvc"].promote_calls == [e["account_id"]]
+    assert e["store"].get_agent_address(e["account_id"]) == old
+
+
+def test_g1_resolve_unknown_drops_cache_even_when_confirm_returns_200(tmp_path):
+    """`_resolve_agent` 回 unknown（金鑰服務正式檔位址讀不到、鏈上是別的位址）、預備檔
+    不存在 → confirm 回 200 `known False`：這條路徑沒有 409／502 的刪除，只靠
+    `_agent_authz` 自己刪舊快取。"""
+    e = _before_renewal(tmp_path, expired=False)
+    assert _dash_agent(e)["days_left"] == 5            # 快取＝續簽前狀態
+    y = "0x" + "ab" * 20
+    e["keysvc"].generated[e["account_id"]] = y         # 已轉正、DB 還是舊位址
+    _put_onchain(e, y)
+    e["keysvc"].address_fail = OSError("socket gone")
+    r = e["client"].post("/api/me/agent/renewal/confirm")
+    assert r.status_code == 200 and r.json()["known"] is False
+    e["keysvc"].address_fail = None
+    e["clock"].t += 5
+    a = _dash_agent(e)
+    assert a["known"] is True and a["authorized"] is True and a["days_left"] == 179
