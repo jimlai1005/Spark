@@ -94,6 +94,10 @@ export function StatusCard({
   // 標籤改顯示「授權已到期」（U5 上線後到期時 state 通常已是 halted）。樣式用中性色，不用紅。
   const authExpired = status?.agent?.authorized === false
     && (state === "following" || state === "halted");
+  // plan 2026-12-24 R11：因授權到期而上鎖（U5 自動平倉停跟）時，「已完成平倉並撤銷、
+  // 不會自動恢復、去 HL 移除 API wallet」那張指引卡與事實相反，改顯示一行中性說明。
+  // 只在 state 確實為 halted 時成立（不一致輸入——例如 following 卻帶 halt_reason——不顯示）。
+  const expiryHalt = state === "halted" && status?.halt_reason === "agent_expiry";
   const stateLabel = authExpired ? c.stateAuthExpired : {
     following: c.stateFollowing,
     paused: c.statePaused,
@@ -163,6 +167,7 @@ export function StatusCard({
       {/* agent 缺席（null／undefined）時整列不掛——也讓沒有 wagmi／react-query provider 的
           既有渲染路徑不受影響。 */}
       {status?.agent != null && <AgentAuthRow agent={status.agent} loginAddress={me?.address ?? ""} />}
+      {expiryHalt && <p className="dash-agent-note" role="status">{c.authExpiryHaltNote}</p>}
       {pauseConfirmOpen && (
         <ConfirmDialog
           title={state === "paused" ? c.resumeConfirm.title : c.pauseConfirm.title}
@@ -190,7 +195,7 @@ export function StatusCard({
           <p style={{ margin: "4px 0 0" }}>{c.closeAllProgress.note}</p>
         </div>
       )}
-      {state === "halted" && (
+      {state === "halted" && !expiryHalt && (
         <div className="dash-guide-card">
           <h4>{c.closeAllDone.title}</h4>
           <p className="hint">{c.closeAllDone.note}</p>

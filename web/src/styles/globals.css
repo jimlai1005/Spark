@@ -1466,7 +1466,7 @@ main.home-page { max-width: 1160px; padding: 0 var(--gutter-page) 90px; }
 .dash-btn-close { background: rgba(var(--neg-rgb), 0.12); border: 1px solid rgba(var(--neg-rgb), 0.4); color: var(--neg); font-size: var(--fs-small); font-weight: 700; border-radius: var(--radius-btn); padding: 10px 16px; cursor: pointer; white-space: nowrap; }
 /* 授權到期日列（plan 2026-12-24 T7）：只有數字顏色，不加外框／背景色塊。 */
 .dash-agent-row { margin: -6px 0 14px; font-size: var(--fs-small); }
-.dash-agent-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.dash-agent-line { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .dash-agent-label { color: var(--text-dim); }
 .dash-agent-value { color: var(--text); }
 .dash-agent-value[data-level="warn"] { color: var(--warn); }
@@ -1475,10 +1475,12 @@ main.home-page { max-width: 1160px; padding: 0 var(--gutter-page) 90px; }
 .dash-agent-note { margin: 6px 0 0; font-size: var(--fs-micro); color: var(--text-dim); }
 .dash-agent-retry { display: inline; padding: 0 4px; font-size: var(--fs-micro); text-decoration: underline; }
 /* 說明提示：absolute 定位、收起時 display:none，不撐開列高。 */
-.dash-hint { position: relative; display: inline-flex; align-items: center; }
+/* 浮層的定位基準是 .dash-agent-line（整列寬），不是圖示本身——以圖示為基準時 left:0 會從圖示
+   位置往右長，窄螢幕（390px）會超出視窗右緣（plan 2026-12-24 T7B F1）。圖示改 static。 */
+.dash-hint { position: static; display: inline-flex; align-items: center; }
 .dash-hint-btn { background: transparent; border: 0; padding: 0 2px; margin: 0; color: var(--text-dim); font-size: var(--fs-small); line-height: 1; cursor: help; }
 .dash-hint-btn:hover, .dash-hint-btn:focus-visible { color: var(--text); }
-.dash-hint-pop { position: absolute; top: calc(100% + 6px); left: 0; z-index: 20; width: max-content; max-width: min(280px, 80vw); padding: 9px 11px; border-radius: 8px; border: 1px solid var(--border); background: var(--card-hover); color: var(--text); font-size: var(--fs-micro); line-height: 1.6; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35); }
+.dash-hint-pop { position: absolute; top: calc(100% + 6px); left: 0; z-index: 20; width: max-content; max-width: min(280px, 100%); padding: 9px 11px; border-radius: 8px; border: 1px solid var(--border); background: var(--card-hover); color: var(--text); font-size: var(--fs-micro); line-height: 1.6; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35); }
 .dash-hint-pop[hidden] { display: none; }
 .dash-divider { height: 1px; background: var(--border); margin: 18px 0; }
 .dash-guards-heading { font-size: var(--fs-small); color: var(--text-dim); margin-bottom: 14px; }

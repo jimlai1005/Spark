@@ -1475,6 +1475,9 @@ export interface DashboardStatus {
   close_request?: DashboardCloseRequest | null;
   /** 選填理由同 `close_request`；後端 `status.agent` 鍵永遠存在（無代理時為 null）。 */
   agent?: DashboardAgentAuthz | null;
+  /** 熔斷原因投影，只有 `"agent_expiry"`（授權到期停跟，plan 2026-12-24 R11）或 `null`。
+   * 選填理由同 `close_request`：後端鍵永遠存在，缺席只在測試假資料裡發生。 */
+  halt_reason?: "agent_expiry" | null;
   guards: DashboardGuards;
 }
 export interface DashboardEquity {

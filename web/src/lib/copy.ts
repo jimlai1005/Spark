@@ -1157,6 +1157,7 @@ export const COPY_ZH = {
       authExpiryHintLabel: "授權到期說明",
       authExpiryHint: "授權每次最長 180 天。到期前 15 分鐘，系統會自動平掉所有倉位並停止跟單，"
         + "避免授權失效後部位無人管理；重新授權後會自動恢復跟單。",
+      authExpiryHaltNote: "授權到期前，系統已自動平倉並停止跟單；重新授權後會自動恢復。",
       /**
        * ⭐ M3 round4 Task R4-4（使用者裁決 4）：暫停／恢復跟單前補一次輕量
        * 確認彈窗（`ConfirmDialog`，防誤觸）——平倉走既有的 `CloseAllModal`
@@ -1512,6 +1513,10 @@ export const COPY_ZH = {
           "這次停止是因為你跟隨的 leader 已被我們下架，不是你的風控門檻被觸發。"
           + "這一種無法自助恢復——請改為選擇另一位 leader。",
         unknown: "目前無法確認你的風控是否被觸發（引擎狀態讀不到）。",
+        agentExpiryNote:
+          "跟單目前因授權到期而停止（系統已在到期前自動平倉），不是風控門檻被觸發。"
+          + "重新授權後會自動恢復。",
+        agentExpiryLink: "前往儀表板重新授權",
       },
     },
     /**
@@ -2900,6 +2905,8 @@ export const COPY_EN: DeepString<typeof COPY_ZH> = {
       authExpiryHint: "Authorization lasts up to 180 days. Fifteen minutes before it expires, all positions are "
         + "closed and copying stops, so nothing is left unmanaged once the authorization lapses. "
         + "Copying resumes automatically after you renew.",
+      authExpiryHaltNote: "Ahead of the authorization's expiry, positions were closed and copying stopped. "
+        + "Copying resumes automatically after you renew.",
       pauseConfirm: {
         title: "Confirm pause following",
         body: "While paused: the system stops opening new positions for you, but reducing/closing "
@@ -3210,6 +3217,10 @@ export const COPY_EN: DeepString<typeof COPY_ZH> = {
           "This stopped because the leader you were following was delisted by us, not because your risk "
           + "threshold was tripped. This kind can't be resumed by yourself — please choose another leader instead.",
         unknown: "Whether your risk controls have tripped can't be confirmed right now (engine status unavailable).",
+        agentExpiryNote:
+          "Copying is currently stopped because the authorization expired (positions were closed "
+          + "beforehand), not because a risk threshold was tripped. It resumes automatically after you renew.",
+        agentExpiryLink: "Go to the dashboard to renew",
       },
     },
     referral: {

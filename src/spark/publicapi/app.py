@@ -67,7 +67,8 @@ from spark.publicapi.explore_store import ADMISSION_MULTIPLIER, CacheEntry, Expl
 # 不在 API 這側重新宣告（兩份定義漂移的症狀是面板永遠顯示健康）。
 from spark.copytrade.config import RISK_COOLDOWN_MIN_HOURS
 from spark.copytrade.equity import sample_coverage
-from spark.copytrade.killswitch import ALERTS_LOG_RELPATH, is_tripped
+from spark.copytrade.killswitch import (ALERTS_LOG_RELPATH, REASON_AGENT_EXPIRY,
+                                        is_tripped)
 from spark.filet.engine_health import (HEARTBEAT_STALE_S, HeartbeatRead,
                                        heartbeat_dir_for, heartbeat_path_for,
                                        read_heartbeat)
@@ -719,6 +720,21 @@ EXPLORE_BUDGET_NOTE = (
 )
 
 
+def _dashboard_halt_reason(hb: "HeartbeatRead", tripped) -> str | None:
+    """熔斷原因的投影，**只有兩個值**：`"agent_expiry"` 或 `None`（plan 2026-12-24 R11）。
+
+    只為一個分岔服務：授權到期造成的鎖（U5 自動平倉停跟）與「客戶自己平倉並撤銷」
+    在畫面上必須講不同的話。其他熔斷原因一律回 None，不外露成新的前端契約。
+    心跳新鮮、`tripped is True`、`risk.halt.reason` 比對常數才成立；`risk`／`halt`
+    缺席或不是 dict 都當 None，不 raise。"""
+    if not hb.fresh or tripped is not True:
+        return None
+    risk = (hb.data or {}).get("risk")
+    halt = risk.get("halt") if isinstance(risk, dict) else None
+    reason = halt.get("reason") if isinstance(halt, dict) else None
+    return REASON_AGENT_EXPIRY if reason == REASON_AGENT_EXPIRY else None
+
+
 def _dashboard_status(mine, hb: "HeartbeatRead", acct: dict | None,
                       leaders_path: str, exchange_dir: str,
                       agent: dict | None = None) -> dict:
@@ -730,7 +746,7 @@ def _dashboard_status(mine, hb: "HeartbeatRead", acct: dict | None,
     if mine is None:
         return {
             "strategy_name": None, "state": "inactive", "following_days": None,
-            "agent": agent,
+            "agent": agent, "halt_reason": None,
             "signal_source_ok": None, "close_request": None,
             "guards": {"scale": {"now": None, "max": None},
                       "leverage": {"now": None, "max": None},
@@ -761,7 +777,7 @@ def _dashboard_status(mine, hb: "HeartbeatRead", acct: dict | None,
                      in _HEALTHY_CYCLE_RESULTS)
     return {
         "strategy_name": strategy_name, "state": state, "following_days": None,
-        "agent": agent,
+        "agent": agent, "halt_reason": _dashboard_halt_reason(hb, tripped),
         "signal_source_ok": bool(hb.fresh and not pause_unknown and last_cycle_ok),
         "close_request": close_request,
         "guards": _dashboard_guards(hb, mine, acct, leaders_path),
@@ -3897,6 +3913,12 @@ def create_app(cfg: ApiConfig, store: ApiStore, keysvc, hl, now_fn=time.time,
             return base + auto + residual
         # ⚠️ 不可自助恢復有三種來源，不得一律說成「leader 被撤銷」（審查 F4）：
         # 客戶會被告知一件不曾發生的事，並被導去做一個解決不了問題的動作。
+        if reason == REASON_AGENT_EXPIRY:
+            # 授權到期的鎖（plan 2026-12-24 R11）：不是風控、不是下架；唯一解法是
+            # 到儀表板重新授權，恢復由引擎自動完成（D15），本頁沒有任何要簽的東西。
+            return ("你的跟單因代理授權到期而停止交易（系統已在到期前自動平倉），"
+                    "不是風控門檻被觸發。到儀表板的「策略狀態」重新授權後會自動恢復，"
+                    "不需要在本頁簽署。")
         if reason == "leader_revoked":
             return ("你的跟單目前因 leader 被撤銷而停止交易。這不是風控熔斷，"
                     "**無法**由你自助恢復——請聯絡我們。")
@@ -4025,7 +4047,9 @@ def create_app(cfg: ApiConfig, store: ApiStore, keysvc, hl, now_fn=time.time,
             # 冷靜期取自**引擎實際在執法的**那一組（心跳的 applied prefs），不是客戶
             # 剛提交但可能還沒生效的那一份——顯示的恢復時刻必須是真的會發生的那個。
             "cooldown_hours": cooldown_h,
-            "resume_at": _resume_at((halt or {}).get("tripped_at"), cooldown_h),
+            # 授權到期的鎖不看冷靜期（D13／D15）：沒有「預計自動恢復」時刻。
+            "resume_at": (None if (halt or {}).get("reason") == REASON_AGENT_EXPIRY
+                          else _resume_at((halt or {}).get("tripped_at"), cooldown_h)),
             "as_of": hb.at,
             "note": (_halt_note(halt, cooldown_h) if tripped
                      else "目前沒有熔斷鎖定。"),

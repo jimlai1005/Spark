@@ -502,3 +502,57 @@ describe("SettingsPage — 風控簽署失敗改 toast（Task 8 R2·P0）", () =
       expect(screen.queryByText(COPY.settings.risk.errors.walletRejected)).not.toBeInTheDocument());
   });
 });
+
+// plan 2026-12-24 Task 7B（R11）：授權到期造成的熔斷，設定頁不得畫成風控／leader 下架。
+describe("SettingsPage — 熔斷提示（HaltedNotice）", () => {
+  const h = COPY.settings.risk.halted;
+  const haltedOf = (reason: string | null, resumable: boolean | null, resume_at: string | null = null) => ({
+    tripped: true, reason, tripped_at: "2026-12-24T02:00:00+00:00", resumable,
+    residual_exposure: false, cooldown_hours: "12", resume_at,
+  });
+
+  it("(j) reason=agent_expiry → 中性提示＋指向 /dashboard 的連結；沒有 alert、恢復按鈕、leader 下架文案", async () => {
+    getMyRisk.mockResolvedValue(riskResp({ halted: haltedOf("agent_expiry", false) }));
+    render(wrap(<SettingsPage />));
+    const note = await screen.findByText(h.agentExpiryNote, { exact: false });
+    expect(note).toHaveAttribute("role", "status");
+    expect(note.className).not.toContain("ops-alert");
+    const link = screen.getByRole("link", { name: h.agentExpiryLink });
+    expect(link).toHaveAttribute("href", "/dashboard");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText(h.title)).toBeNull();
+    expect(screen.queryByText(h.leaderRevokedNote)).toBeNull();
+    expect(screen.queryByText(h.resumeButton)).toBeNull();
+    expect(screen.queryByText(new RegExp(h.resumeAtLabel))).toBeNull();
+    expect(screen.queryByText(new RegExp(h.cooldownLabel))).toBeNull();
+    expect(screen.queryByText(new RegExp(h.reasonLabel))).toBeNull();
+  });
+
+  it("(j) 即使後端（錯誤地）給了 resumable=true／resume_at，agent_expiry 仍不顯示恢復按鈕與預計時間", async () => {
+    getMyRisk.mockResolvedValue(riskResp({ halted: haltedOf("agent_expiry", true, "2026-12-24T14:00:00+00:00") }));
+    render(wrap(<SettingsPage />));
+    await screen.findByText(h.agentExpiryNote, { exact: false });
+    expect(screen.queryByText(h.resumeButton)).toBeNull();
+    expect(screen.queryByText(new RegExp(h.resumeAtLabel))).toBeNull();
+  });
+
+  it("(k) reason=leader_revoked 既有呈現不變：alert 框、leader 下架說明、無恢復按鈕", async () => {
+    getMyRisk.mockResolvedValue(riskResp({ halted: haltedOf("leader_revoked", false) }));
+    render(wrap(<SettingsPage />));
+    expect(await screen.findByText(h.title)).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+    expect(screen.getByText(h.leaderRevokedNote)).toBeInTheDocument();
+    expect(screen.queryByText(h.resumeButton)).toBeNull();
+    expect(screen.queryByText(h.agentExpiryNote, { exact: false })).toBeNull();
+  });
+
+  it("(k) reason=drawdown 既有呈現不變：alert 框、預計自動恢復時間、恢復按鈕", async () => {
+    getMyRisk.mockResolvedValue(riskResp({ halted: haltedOf("drawdown", true, "2026-12-24T14:00:00+00:00") }));
+    render(wrap(<SettingsPage />));
+    expect(await screen.findByText(h.title)).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+    expect(screen.getByText(new RegExp(h.resumeAtLabel))).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: h.resumeButton })).toBeInTheDocument();
+    expect(screen.queryByText(h.agentExpiryNote, { exact: false })).toBeNull();
+  });
+});

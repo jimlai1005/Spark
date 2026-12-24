@@ -268,6 +268,15 @@ function HaltedNotice({ halted, busy, note, error, onResume, onDismissError, c }
     return <p className="hint risk-halt-unknown" role="status">{h.unknown}</p>;
   }
   if (!halted.tripped) return null;
+  // plan 2026-12-24 R11：授權到期的鎖不是風控、也不是 leader 下架；沒有冷靜期、沒有恢復按鈕，
+  // 唯一的下一步是回儀表板重新授權。提前 return，下面的告警框與其中三句話都不適用。
+  if (halted.reason === "agent_expiry") {
+    return (
+      <p className="hint risk-halt-agent-expiry" role="status">
+        {h.agentExpiryNote} <Link href="/dashboard">{h.agentExpiryLink}</Link>
+      </p>
+    );
+  }
   const resumable = halted.resumable === true;
   return (
     <div className="ops-alert risk-halted" role="alert">

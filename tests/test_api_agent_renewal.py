@@ -512,3 +512,152 @@ def test_no_secret_in_responses_or_logs(tmp_path, caplog):
     blob = "\n".join(texts) + "\n" + caplog.text
     for k, v in e["keysvc"].secret_keys.items():
         assert v not in blob, k
+
+
+# ------------------------------------------------ 7B. 授權到期停跟時的畫面一致性
+# plan 2026-12-24 Task 7B（R11）：熔斷原因取自心跳既有的 `risk.halt.reason`。
+
+def _write_hb(env, *, tripped=True, reason="agent_expiry", halt="auto",
+              risk="auto", age_s=5.0, cooldown_hours=None):
+    """以引擎的同一個產生器寫心跳（時間軸跟 fake clock 走）。`halt`／`risk` 傳
+    "auto" 用 reason 組出 `risk.halt`；傳其他值則原樣塞進心跳（壞形狀測試用）。"""
+    from spark.filet.engine_health import (build_heartbeat, heartbeat_path_for,
+                                           write_heartbeat)
+    risk_halt = ({"tripped": True, "reason": reason,
+                  "resumable": reason in ("drawdown", "total_drawdown", "cost_breach"),
+                  "residual_exposure": False,
+                  "tripped_at": "2026-12-24T02:00:00+00:00"}
+                 if halt == "auto" else halt)
+    prefs = ({"enabled": True, "cooldown_hours": cooldown_hours}
+             if cooldown_hours is not None else None)
+    payload = build_heartbeat(
+        account_id=env["account_id"], now_s=NOW_S - age_s,
+        killswitch_tripped=tripped, coverage=None, alerts_count=0,
+        leader_address=_LEADER, leader_source="manifest", leader_kind="standard",
+        allocated_capital="1000.00", capital_utilization="0.5000",
+        use_full_equity=False, capital_source="customer_signed",
+        capital_changed_at=None, risk_controls_enabled=True,
+        risk_source="customer_signed", risk_changed_at=None,
+        risk_prefs=prefs, risk_halt=risk_halt,
+        cycle_result="no_action", cycle_detail=None)
+    if risk != "auto":
+        payload["risk"] = risk
+    write_heartbeat(heartbeat_path_for(env["cfg"].exchange_dir, env["account_id"]),
+                    payload)
+
+
+def _status(env):
+    r = env["client"].get("/api/me/dashboard")
+    assert r.status_code == 200
+    return r.json()["status"]
+
+
+def test_7b_a_expiry_lock_projects_halt_reason(tmp_path):
+    e = _setup(tmp_path, activated=True)
+    _write_hb(e, reason="agent_expiry")
+    st = _status(e)
+    assert st["state"] == "halted"
+    assert st["halt_reason"] == "agent_expiry"
+
+
+@pytest.mark.parametrize("reason", ["drawdown", "total_drawdown", "cost_breach",
+                                    "leader_revoked", "owner_close", ""])
+def test_7b_b_other_reasons_do_not_leak_halt_reason(tmp_path, reason):
+    e = _setup(tmp_path, activated=True)
+    _write_hb(e, reason=reason)
+    st = _status(e)
+    assert st["state"] == "halted"
+    assert st["halt_reason"] is None
+
+
+def test_7b_c_not_tripped_or_stale_or_malformed_never_raises(tmp_path):
+    e = _setup(tmp_path, activated=True)
+    # tripped False（即使 halt 區塊殘留 agent_expiry）
+    _write_hb(e, tripped=False, reason="agent_expiry")
+    assert _status(e)["halt_reason"] is None
+    # 心跳過期
+    _write_hb(e, reason="agent_expiry", age_s=3600.0)
+    assert _status(e)["halt_reason"] is None
+    # halt 為 None
+    _write_hb(e, halt=None)
+    assert _status(e)["halt_reason"] is None
+    # halt 不是 dict
+    _write_hb(e, halt="agent_expiry")
+    assert _status(e)["halt_reason"] is None
+    # risk 缺席
+    from spark.filet.engine_health import heartbeat_path_for, write_heartbeat
+    _write_hb(e, reason="agent_expiry")
+    import json as _json
+    path = heartbeat_path_for(e["cfg"].exchange_dir, e["account_id"])
+    with open(path) as f:
+        payload = _json.load(f)
+    del payload["risk"]
+    write_heartbeat(path, payload)
+    st = _status(e)
+    assert st["state"] == "halted" and st["halt_reason"] is None
+    # 沒有心跳檔
+    import os
+    os.unlink(path)
+    assert _status(e)["halt_reason"] is None
+
+
+def test_7b_d_inactive_account_has_key_with_none(tmp_path):
+    e = _setup(tmp_path, activated=False)
+    st = _status(e)
+    assert st["state"] == "inactive"
+    assert "halt_reason" in st and st["halt_reason"] is None
+
+
+def test_7b_e_risk_endpoint_agent_expiry_note_and_no_resume_at(tmp_path):
+    e = _setup(tmp_path, activated=True)
+    # 帶著冷靜期設定：其他 reason 會算出 resume_at，agent_expiry 不得有
+    _write_hb(e, reason="agent_expiry", cooldown_hours="12")
+    h = e["client"].get("/api/me/risk").json()["halted"]
+    assert h["tripped"] is True and h["reason"] == "agent_expiry"
+    assert "重新授權" in h["note"]
+    assert "請聯絡我們" not in h["note"]
+    assert "leader" not in h["note"]
+    assert h["resume_at"] is None
+    assert h["resumable"] is False
+
+
+def test_7b_f_other_reasons_note_and_resume_at_unchanged(tmp_path):
+    """釘住不變式：leader_revoked／drawdown 的 note 與 resume_at 與改動前相同。"""
+    e = _setup(tmp_path, activated=True)
+    _write_hb(e, reason="leader_revoked", cooldown_hours="12")
+    h = e["client"].get("/api/me/risk").json()["halted"]
+    assert h["note"] == ("你的跟單目前因 leader 被撤銷而停止交易。這不是風控熔斷，"
+                         "**無法**由你自助恢復——請聯絡我們。")
+    assert h["resume_at"] == "2026-12-24T14:00:00+00:00"
+
+    _write_hb(e, reason="drawdown", cooldown_hours="12")
+    h = e["client"].get("/api/me/risk").json()["halted"]
+    assert h["note"] == ("你的跟單目前因風控熔斷而停止交易。冷靜期（12 小時）屆滿後會"
+                         "自動恢復；要立即恢復請在本頁簽署一次「立即恢復跟單」。")
+    assert h["resume_at"] == "2026-12-24T14:00:00+00:00"
+    assert h["resumable"] is True
+
+
+@pytest.mark.parametrize("data", [
+    {"risk": "agent_expiry"}, {"risk": None}, {"risk": []},
+    {"risk": {"halt": "agent_expiry"}}, {"risk": {"halt": None}},
+    {"risk": {"halt": {}}}, {"risk": {"halt": {"reason": None}}},
+    {"risk": {"halt": {"reason": ["agent_expiry"]}}}, {}, None])
+def test_7b_c_halt_reason_helper_tolerates_malformed_heartbeat(data):
+    """risk／halt 形狀壞掉（缺鍵、不是 dict）一律當 None、不得 raise。
+    直接測投影函式：同一份壞 `risk` 在 `_dashboard_guards` 另有既有的失敗路徑，
+    走整個 endpoint 會被那條路徑遮住。"""
+    from spark.filet.engine_health import HeartbeatRead
+    from spark.publicapi.app import _dashboard_halt_reason
+    hb = HeartbeatRead("ok", at="x", age_s=1.0, data=data)
+    assert _dashboard_halt_reason(hb, True) is None
+
+
+def test_7b_c_halt_reason_helper_positive_and_gates():
+    from spark.filet.engine_health import HeartbeatRead
+    from spark.publicapi.app import _dashboard_halt_reason
+    data = {"risk": {"halt": {"reason": "agent_expiry"}}}
+    assert _dashboard_halt_reason(HeartbeatRead("ok", data=data), True) == "agent_expiry"
+    assert _dashboard_halt_reason(HeartbeatRead("ok", data=data), False) is None
+    assert _dashboard_halt_reason(HeartbeatRead("ok", data=data), None) is None
+    assert _dashboard_halt_reason(HeartbeatRead("stale"), True) is None
