@@ -366,6 +366,9 @@ describe("AgentAuthRow — 確認中慢速輪詢（G2）", () => {
     expect(await screen.findByText(c.renewDone)).toBeInTheDocument();
     expect(postAgentRenewalConfirm).toHaveBeenCalledTimes(7);
     expect(calls.at(-1)).toBe("invalidate");
+    // 兩次 invalidate：進入「確認中」一次、慢速輪詢成功後再一次——少了後者，儀表板會
+    // 停在續簽前的到期日與按鈕（mock 的 rejected/resolved once 不寫 calls，所以要數次數）。
+    await waitFor(() => expect(qc.invalidateQueries).toHaveBeenCalledTimes(2));
     expect(screen.queryByText(c.renewConfirming)).toBeNull();
     expect(screen.queryByText(c.renewPending)).toBeNull();
   });
