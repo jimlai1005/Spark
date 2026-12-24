@@ -545,6 +545,7 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 | 8 | 完成 | `2755ee9` | 主線程親跑測試網：`uv run pytest tests/integration/test_agent_rotation_testnet.py -m integration -q` → 1 passed（76 秒）／測試檔已讀（8 步驟齊、只用測試網、`finally` 有 sweep）／主線程親做一個變異（`rebind_agent_signer` 改成不換＋拿掉 wallet 斷言）→ 在步驟 6 失敗「換簽章者後撤單未被交易所接受」，證明步驟 6 是真的寫入證據、E5 在測試網成立。builder 取捨（主線程認可）：步驟 2 用 SDK `Exchange.order` 直接掛單、不帶 builder（測試網未核准 builder 費率；只在測試檔內）；步驟 3 用 httpx 直送以讀到被拒字串。`AgentWatch` 建構子實際參數名是 `in_use_address`（plan 寫 `in_use`） |
 | 9 | 完成（含主線程兩處小修） | `991bb02`＋小修 | RUNBOOK §5.8m 全文已讀（277 行）／`architecture.md` §6a 與 `CLAUDE.md` 紅線 5 新增行已讀（CLAUDE.md 1 增 0 刪）／主線程抽核：引用的章節（§3.2、§4.2、§5.5.4、§5.8l、§9.2）與腳本（`deploy/reload_follower.sh`、`deploy/ops/web_build_swap.sh`）存在；`key_files_signature`＝(inode, mtime_ns)（touch 會觸發重查）、`should_check` 的查核時機、`_resolve_agent` 的 DB 自癒三步與文件敘述一致。主線程小修：`config.py` 的 `agent_expiry_flatten` 註解對齊 R7（builder 發現）；RUNBOOK 第 6 節(丁)「下一輪」改寫準。**RUNBOOK 的指令未在正式機實跑**（文件已註明哪些是讀程式推論） |
 | 10 | 第一輪：1 Critical／5 Warning／4 Suggestion（reviewer 親跑全套 4165 passed、前端 914 passed、自做 19 個變異存活 4 個）；主線程親跑兩支重現腳本，C1、W1 皆重現 → 修正中（Task 10-fix1） | | 報告：`docs/superpowers/research/2026-12-24-agent-expiry-review-round1.md` |
+| 10-fix1 | 完成（含主線程裁決 R16 改一條既有測試） | 見 git log（fix＋docs 兩個 commit） | 全套 4182 passed, 43 deselected／ruff 乾淨／`npm test` 86 檔 919 passed／typecheck 無錯／`src/spark/copytrade`、`reload_follower.sh`、前端非測試檔相對 `7583d5e` 零改動／**兩支重現腳本翻轉**：`probe_keysvc_down.py` 第一次 `known False`、金鑰服務恢復 +120 秒 `authorized True`＋`promote` 一筆；`test_probe_rearm_in_window.py` 第一輪結束即為 `agent_expiry` 鎖（平倉 1、撤單 2）／產品程式 diff 與 RUNBOOK diff 已讀／主線程親做七個變異全被抓到（清單為空也回 unknown、不計 staged 讀取失敗、不計 address 讀取失敗、金鑰服務正常也回 unknown、第二次判定寫死關閉、第二次判定移到 run_cycle 之前、第二次判定無視開關） |
 
 ### 主線程裁決記錄
 
@@ -564,6 +565,7 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 - **R13（第一輪審核 C1，主線程裁決）**：Task 6 原文「keysvc 不可達 → 視同該步驟不成立」與 D5 衝突，**以 D5 為準**：金鑰服務讀取失敗且鏈上清單非空時，API 回 `known False`（畫面顯示「—」）、不快取；清單為空才判未授權。續簽 payload 在這種狀態下回 502，不備金鑰、不叫客戶簽。
 - **R14（第一輪審核 W1，主線程裁決）**：不改 `run_cycle`（§4）。在 `cycle()` 的 `run_cycle` 之後再判一次到期視窗：同一輪內若有別種鎖被解開並開了倉，當輪就收掉並上 `agent_expiry` 鎖。代價是極少數情況下多一次來回的手續費；換到的是「最後 15 分鐘開的倉不會留到授權失效之後」。沒有選「視窗內暫緩解鎖」：`auto_rearm` 在 `run_cycle` 內部，擋不到。
 - **R15（第一輪審核 W4，主線程裁決）**：RUNBOOK 提供排除單顆的重啟指令，並寫明「不重啟」不是保證（之後任何重啟都會跑新版），要保證得在該顆 env 加 `COPY_AGENT_EXPIRY_FLATTEN=false`。`0x6b3e7…c232c` 是否在到期前升級仍由使用者在部署時決定（R12）。不改 `reload_follower.sh`。
+- **R16（T10-fix1 回報，主線程裁決並自行修改測試）**：R14 的第二次判定使「收尾在寫下鎖之前就失敗」的情況同一輪會再試一次（既有測試 `test_wind_down_exception_is_loud_and_retried` 原本斷言每輪一次）。裁決：**接受同輪重試**，測試改為每輪兩次。理由：收尾＝撤單＋reduce-only 平倉，重試安全（工程原則 2）；收尾失敗時當輪 `run_cycle` 是在未上鎖下跑的，可能已在視窗內開倉，再試一次正是 R14 要的；每次失敗都發 critical（正式環境 `dedup_key` 去重）。不為此加旗標。
 
 ### Task 7 用的 API 介面（T6 實作結果，主線程已讀過程式核對）
 
