@@ -908,6 +908,28 @@ def test_g1_payload_drops_existing_cache(tmp_path):
     assert e["hl"].agents_calls == calls + 1
 
 
+def test_g1_payload_unknown_502_also_drops_existing_cache(tmp_path):
+    """payload 在「金鑰服務讀不到、看不清現況」而回 502 的那條路也要刪掉既有快取。
+    情境：客戶按過續簽（預備金鑰 Y 已備）→ 儀表板把「舊金鑰剩 5 天」寫進快取 → 客戶在錢包
+    簽完（Y 上鏈取代舊金鑰）但沒走到 confirm → 300 秒內再按一次續簽、此時金鑰服務讀不到。
+    快取描述的是續簽前的狀態，不能留著。"""
+    e = _before_renewal(tmp_path, expired=False)
+    y = e["client"].post("/api/me/agent/renewal/payload",
+                         json={"chain_id": 421614}).json()["agent_address"].lower()
+    assert _dash_agent(e)["days_left"] == 5            # 寫入快取（續簽前狀態）
+    _put_onchain(e, y)                                 # 同名取代：鏈上只剩 Y
+    e["keysvc"].address_fail = OSError("socket gone")
+    e["keysvc"].staged_fail = OSError("socket gone")
+    assert e["client"].post("/api/me/agent/renewal/payload",
+                            json={"chain_id": 421614}).status_code == 502
+    e["keysvc"].address_fail = None
+    e["keysvc"].staged_fail = None
+    calls = e["hl"].agents_calls
+    a = _dash_agent(e)
+    assert e["hl"].agents_calls == calls + 1           # 重查，不吃舊快取
+    assert a["authorized"] is True and a["days_left"] != 5
+
+
 def test_g1_unknown_result_drops_existing_cache(tmp_path):
     """`_agent_authz`：結果不是 known → 刪掉既有快取項目（不只是不寫）。fresh 路徑
     （confirm）讀不到時，之後 TTL 內的 dashboard 必須重查而不是吃舊值。"""
