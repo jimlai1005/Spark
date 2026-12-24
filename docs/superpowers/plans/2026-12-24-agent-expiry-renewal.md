@@ -568,7 +568,7 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 - （R14 殘留）`run_cycle` 執行期間剛好跨過到期時刻：第二次視窗判定已不成立，該輪若開了新倉不會被平。
 - `agent_expiry` 鎖期間，既有熔斷路徑會發「只能人工處理」「re-arm＝人工刪除該檔」兩則訊息，對這個原因不適用；本次不改 `loop.py`／`killswitch.py` 的既有文字，只在 RUNBOOK 註明。要改文字需使用者同意動核心迴圈。
 
-- （R17 殘留）續簽確認一直失敗、前端慢速輪詢（約 2 分鐘）也放棄之後，若期間有一次一般的儀表板讀取把舊狀態寫進快取，畫面最多再舊 300 秒；之後下一次讀取會自行轉正。
+- （R17 殘留；第三輪審核 S-B 更正觸發條件）前端慢速輪詢（約 2 分鐘）用完、顯示「鏈上尚未確認」時，元件自己那次重新整理儀表板就會把續簽前的狀態寫進快取（不需要另有一次一般的儀表板讀取）；新位址若在這之後才上鏈，畫面最多再舊 300 秒，之後下一次讀取會自行轉正。
 - （第二輪觀察）金鑰服務長期壞掉、鏈上清單非空、我方代理已到期：儀表板顯示「—」而非「已到期」，也沒有按鈕（金鑰服務壞著本來就無法續簽）；引擎有自己的讀取路徑，照樣發 `agent_unauthorized`。
 - （第二輪觀察）到期日顯示的是 UTC 日期、沒有標時區，UTC+8 的客戶在部分時段會看到差一天（剩餘天數不受影響）。
 - （第二輪觀察）`/api/ops/health` 的列沒有投影 `agent_checked_at_s`；HL 連續多天讀不到時面板仍顯示上次狀態，只在連續 6 次失敗時發一則 warn。新鮮度要看心跳檔（RUNBOOK §5.8m 4(b)）。
@@ -597,6 +597,8 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 | 10-fix1 | 完成（含主線程裁決 R16 改一條既有測試） | 見 git log（fix＋docs 兩個 commit） | 全套 4182 passed, 43 deselected／ruff 乾淨／`npm test` 86 檔 919 passed／typecheck 無錯／`src/spark/copytrade`、`reload_follower.sh`、前端非測試檔相對 `7583d5e` 零改動／**兩支重現腳本翻轉**：`probe_keysvc_down.py` 第一次 `known False`、金鑰服務恢復 +120 秒 `authorized True`＋`promote` 一筆；`test_probe_rearm_in_window.py` 第一輪結束即為 `agent_expiry` 鎖（平倉 1、撤單 2）／產品程式 diff 與 RUNBOOK diff 已讀／主線程親做七個變異全被抓到（清單為空也回 unknown、不計 staged 讀取失敗、不計 address 讀取失敗、金鑰服務正常也回 unknown、第二次判定寫死關閉、第二次判定移到 run_cycle 之前、第二次判定無視開關） |
 | 10 第二輪 | 0 Critical／2 Warning／4 Suggestion；第一輪各條確認已修（reviewer 親跑全套 4182 passed、前端 919 passed；第一輪存活的四個變異現皆被抓到；另做 17 個變異存活 3 個，其中 2 個實務上走不到）；主線程親跑兩支重現腳本，W-A、S-2 皆重現 → 修正中（Task 10-fix2） | | 報告：`docs/superpowers/research/2026-12-24-agent-expiry-review-round2.md` |
 | 10-fix2 | 完成（主線程驗收時補兩條測試） | `d86f958`（fix）、`f7ea526`（docs）、`fd93d2e`／`aa39298`（主線程補測） | 全套 4204 passed, 43 deselected（補測前；補測後該檔 84 passed）／ruff 乾淨／`npm test` 86 檔 928 passed／typecheck 無錯／`loop.py`、`orders.py`、`positions.py`、`killswitch.py`、`config.py`、`reload_follower.sh` 相對 `05068d7` 零改動／**兩支重現腳本翻轉**：`probe_confirm_unknown_stale_cache.py` confirm 502 後 +5 秒儀表板即 `authorized True`、`days_left 179`（兩個情境）；`probe_first_read_fail.py` 重啟於到期前 20／12／9 分鐘且第一次讀取失敗，皆進得了平倉視窗／產品程式 diff 與 RUNBOOK diff 已讀／主線程親做變異：前端 6 個抓到 5 個，存活的「慢速確認成功後不刷新儀表板」補測 `fd93d2e` 後被抓到；後端 9 個抓到 8 個（讀取失敗不清快取、unknown 不清、payload 不清、confirm 502 不清、confirm 409 不清、首次讀取失敗不還原計時、寫檔失敗不刪空檔、第二次判定移出 finally），存活的「payload 回 502（金鑰服務讀不到）那條路不清快取」補測 `aa39298` 後被抓到。**未做**：這一輪的前端改動沒有重做截圖檢查（只有單元測試） |
+| 10 第三輪 | **0 Critical／0 Warning／3 Suggestion**；第二輪 W-A、W-B、S-1～S-4 逐條確認已修（reviewer 親跑全套 4205 passed、前端 928 passed；做 29 個變異存活 3 個：2 個等價、1 個是既有測試缺口 S-C）；主線程親跑三支探針，S-A、S-B、S-C 皆重現 | | 報告：`docs/superpowers/research/2026-12-24-agent-expiry-review-round3.md` |
+| 10-fix3 | 完成（主線程自行小修，未再送審） | 見 git log（fix＋test＋docs） | S-A：`AgentAuthRow.tsx` 快速階段遇 409 `no_agent` 直接 `pending`、不進慢速輪詢（+6 行），既有測試改用慢速間隔 1ms 並斷言 confirm 只打 1 次——拿掉修正該測試失敗／S-B：RUNBOOK §5.8m 與 §7 的 R17 殘留改寫觸發條件（`pending` 那次重新整理本身就會寫入快取）／S-C：兩條 G4 測試加心跳斷言（`result=error`、鎖狀態）——「例外時不發心跳」變異現被抓到（2 failed）／`tests/test_agent_expiry_flatten.py` 41 passed、ruff 乾淨、`npm test` 86 檔 928 passed、typecheck 無錯 |
 
 ### 主線程裁決記錄
 
