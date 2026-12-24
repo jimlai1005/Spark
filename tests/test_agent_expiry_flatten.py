@@ -43,8 +43,9 @@ from spark.copytrade.loop import run_cycle as real_run_cycle
 from spark.copytrade.notifier import RecordingNotifier
 from spark.exchange.base import OpenOrder, Position
 from spark.exchange.fakes import FakeAdapter
+from spark.filet.engine_health import heartbeat_path_for
 from spark.keystore.envfile import EnvFileKeyStore
-from tests.test_run_copytrade_wiring import _LEADER, _ME, _wire_env
+from tests.test_run_copytrade_wiring import _LEADER, _ME, _exchange_dir, _wire_env
 
 DAY_S = 86400
 
@@ -709,10 +710,21 @@ def test_g4_second_judgement_runs_even_when_run_cycle_raises(world):
     assert calls["n"] == 1
     assert arm.exists() and world.arm()["reason"] == "agent_expiry"
     assert len(world.cancels) == 2 and len(world.closes) == 1
+    # 第三輪審核 S-C：例外那一輪心跳照發（result=error），而且看得到第二次判定剛寫下的鎖
+    # （內層 finally 先於外層 finally）。
+    hb = _heartbeat(world)
+    assert hb["last_cycle"]["result"] == "error"
+    assert hb["killswitch_tripped"] is True
+
+
+def _heartbeat(world) -> dict:
+    return json.loads(
+        heartbeat_path_for(_exchange_dir(world.tmp_path), "alice").read_text())
 
 
 def test_g4_run_cycle_exception_still_publishes_error_heartbeat_path(world):
-    """例外往外傳的行為不變：沒有鎖要處理（視窗外）時，原例外原樣離開 `cycle()`。"""
+    """例外往外傳的行為不變：沒有鎖要處理（視窗外）時，原例外原樣離開 `cycle()`，
+    而且這一輪的心跳照發、`result=error`（工程原則 6：面板不得停在上一輪的 ok）。"""
     world.list_agents(world.active, vu_ms=world.vu_ms(901))
     world.start()
 
@@ -723,6 +735,9 @@ def test_g4_run_cycle_exception_still_publishes_error_heartbeat_path(world):
     with pytest.raises(ValueError, match="plain failure"):
         world.run()
     _assert_no_actions(world)
+    hb = _heartbeat(world)
+    assert hb["last_cycle"]["result"] == "error"
+    assert hb["killswitch_tripped"] is False
 
 
 # ── 10-fix2 G5(o)（S-2／R19）：到期前 9 分鐘重啟、第一次讀取失敗 ───────────────────
