@@ -126,6 +126,12 @@ export function AgentAuthRow({
       void refresh();
       return;
     }
+    if (outcome === "no_agent") {
+      // 不可能自行恢復（後端已無這個帳號的 agent）：不進慢速輪詢、立即停止。
+      setPhase({ t: "pending" });
+      void refresh();
+      return;
+    }
     // 簽名已送出、鏈上尚未確認：中性提示，並在有限時間內慢速輪詢 confirm，
     // 讓「稍後會自動更新」成真。按鈕在 confirming 期間 disabled（再按會備出新金鑰，撞 E7）。
     setPhase({ t: "confirming" });

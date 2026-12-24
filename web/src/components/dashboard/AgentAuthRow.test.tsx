@@ -267,14 +267,18 @@ describe("AgentAuthRow — 一鍵重新授權", () => {
     expect(calls.at(-1)).toBe("invalidate");
   });
 
-  it("confirm 回 409 但代碼不是 not_yet_onchain（no_agent）→ 不重試", async () => {
+  it("confirm 回 409 但代碼不是 not_yet_onchain（no_agent）→ 不重試、不進慢速輪詢、直接 renewPending", async () => {
     postAgentRenewalConfirm.mockRejectedValue(
       new ApiError("client", "no agent", 409, "no agent", undefined, "no_agent"),
     );
-    renderRow(EXPIRED);
+    // 慢速間隔設成 1ms：若誤進慢速輪詢，會立刻多打一次 confirm（預設 1 小時會把這個錯藏住）。
+    renderRow(EXPIRED, { slowRetryDelayMs: 1 });
     await click();
-    expect(await screen.findByText(c.renewConfirming)).toBeInTheDocument();
+    expect(await screen.findByText(c.renewPending)).toBeInTheDocument();
+    await new Promise((r) => setTimeout(r, 50));
     expect(postAgentRenewalConfirm).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(c.renewConfirming)).toBeNull();
+    expect(screen.getByRole("button", { name: c.renewBtn })).not.toBeDisabled();
   });
 
   it("confirm 回 200 但 known=false → 不顯示續簽成功，顯示確認中提示", async () => {
