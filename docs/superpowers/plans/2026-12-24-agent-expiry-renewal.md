@@ -552,6 +552,45 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 
 **驗收（主線程親跑）：** `uv run pytest -q` 全綠；ruff；`cd web && npm test && npm run typecheck`；`git diff 0f406d6 --stat -- src/spark/copytrade/loop.py src/spark/copytrade/orders.py src/spark/copytrade/positions.py src/spark/copytrade/killswitch.py deploy/reload_follower.sh` 為空；兩支重現腳本翻轉（`probe_confirm_unknown_stale_cache.py` 的 `dashboard#1 +5s` 兩個情境都是 `authorized True`／`days_left 179`；`probe_first_read_fail.py` 的 `vu-9min` 情境出現 in-window view）；變異由主線程重做。
 
+### Task 10-fix4 `@inline`：錢包未連接時「重新授權」不能是一顆沒有說明的反灰按鈕（裁決 R20）
+
+**來源**：主線程 2026-12-24 做 T10-fix2／fix3 的版面檢查時發現（三輪審核都沒提到）。模擬頁面沒有接錢包，`AgentAuthRow.tsx` 的按鈕因
+`disabled={!chainId || !loginAddress || lockButton}` 一直反灰、沒有任何說明。真實情境：**登入（server session）仍有效、但瀏覽器錢包上鎖或未連接**
+（重開瀏覽器後很常見；onboarding 已有同一情境的處理：`web/src/components/wizard/ReconnectGate.tsx`）。授權到期的客戶回來看到一顆按不下去的按鈕，
+違背 U3／「一鍵重新簽」的目的。
+
+**範圍**：只改 `web/src/components/dashboard/AgentAuthRow.tsx`、`web/src/components/dashboard/AgentAuthRow.test.tsx`、`web/src/lib/copy.ts`（ZH／EN 各加一個鍵）；
+其他測試檔若因新 hook 而壞，只准補 mock，不改斷言的意思。**不改** `useWalletLogin.ts`、`useSignTypedData.ts`、`WalletPicker.tsx`、`ReconnectGate.tsx`、`globals.css`、任何後端檔。
+
+**先讀**：`web/src/components/wizard/ReconnectGate.tsx`（要照抄的寫法：`useWalletLogin({ connectOnly: true })`＋`<WalletPicker>`）、`web/src/lib/useWalletLogin.ts` 檔頭、
+`web/src/components/dashboard/AgentAuthRow.tsx` 全檔、`AgentAuthRow.test.tsx` 開頭的 mock 區。
+
+- [ ] **H1 行為**（`showButton` 為真時才有任何按鈕；`showButton` 為假時本 task 不得多出任何東西）
+  - 錢包狀態取 wagmi `useAccount()` 的 `status`。「可簽」＝簽名 hook 的 `ready` 為真且 `chainId` 有值。
+  - 可簽：行為與現在完全相同。
+  - 不可簽且 `status === "disconnected"`：按鈕**文字改為 `c.reconnectBtn`、可按**（`lockButton` 或 `!loginAddress` 時仍 disabled；樣式 class 不變）。
+    按下只做一件事：`login.start()`（`useWalletLogin({ connectOnly: true })`）——**不得**呼叫 `postAgentRenewalPayload`、不得接著自動簽名
+    （連上之後按鈕變回「重新授權」，客戶再按一次才簽；每按一次只發生一件事，錢包視窗不會無預警跳出）。
+    `login.phase !== "idle"` 時按鈕 disabled；`login.pickerOpen` 時照 ReconnectGate 渲染 `<WalletPicker>`；`login.error` 用既有的 `dash-agent-note`（`role="status"`）顯示。
+  - 不可簽且 `status` 為 `connecting`／`reconnecting`（頁面剛載入、wagmi 正在還原連線）或 `connected`（client 還沒就緒的瞬間）：維持現狀——「重新授權」disabled、不顯示任何提示（避免載入時文字閃一下）。
+  - `phase` 為 `busy`／`confirming` 時一切照舊（按鈕 disabled、文字不變）：慢速輪詢不需要錢包，錢包中途斷線不影響。
+  - 錯誤狀態裡的「重試」（`retrySubmit`，重送已簽好的內容）不需要錢包，不動。
+  - 不加紅框、不加急迫用語、不加新的說明句（2026-09-29 裁決）；版面高度不得因此改變（只有按鈕文字不同）。
+- [ ] **H2 文案**：`copy.ts` 在 `renewBtn` 所在的同一個物件加 `reconnectBtn`：ZH「重新連接錢包」、EN「Reconnect wallet」（與 `wizard.reconnectButton` 同字，不跨命名空間借用）。ZH／EN 結構對稱。
+- [ ] **H3 測試**（`AgentAuthRow.test.tsx`；既有 41 條不得改斷言的意思，需要時只調 mock 預設為「已連線、可簽」）
+  - (a) disconnected＋renewable：按鈕名稱是 `reconnectBtn`、enabled；按下 → `login.start` 呼叫 1 次、`postAgentRenewalPayload` 0 次、`signRaw` 0 次。
+  - (b) reconnecting（與 connecting 各一）：按鈕名稱是 `renewBtn`、disabled；找不到 `reconnectBtn`。
+  - (c) disconnected → 之後 mock 變成已連線並 rerender：按鈕變回 `renewBtn`、enabled；此時按下才走原本的續簽流程（payload 1 次）。
+  - (d) `login.pickerOpen` → 畫面上有 WalletPicker（可 mock 該元件，斷言帶入的 `candidates` 與 `onPick`→`login.choose`、`onCancel`→`login.cancelPicker`）。
+  - (e) `login.error` 有值 → 以 `role="status"` 顯示該字串。
+  - (f) `login.phase !== "idle"` → `reconnectBtn` disabled。
+  - (g) disconnected 但 `renewable: false`（或 `known: false`）→ 沒有任何按鈕。
+  - (h) disconnected＋`phase` 為確認中（走完簽名進入慢速輪詢後把 mock 切成 disconnected 並 rerender）→ 按鈕仍 disabled、輪詢照常打 confirm。
+- [ ] **H4 驗收**：`export PATH="/Users/jim/.nvm/versions/node/v24.18.0/bin:$PATH" && cd web && npm test`（全綠，貼末尾）、`npm run typecheck`（無錯）；
+  `git diff --stat bb5268b -- src tests scripts deploy` 為空（後端零改動）；自做至少 4 個變異並列出哪條測試抓到
+  （disconnected 時仍 disabled、按 reconnect 時誤呼叫 payload、reconnecting 時誤顯示 reconnectBtn、`renewable:false` 時誤顯示按鈕）。**不得跑 `npm run build`、不得啟動 dev server。**
+- [ ] **H5 commit**：`fix:` 一行敘述＋`Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>`；不 push。
+
 ## 7. 殘留風險（上線後仍存在，已知並接受或待觀察）
 
 - 客戶簽完到引擎換金鑰之間最多一輪（約 60 秒）寫入會被拒；掛單不受影響（E8），下一輪對帳補上。
@@ -636,3 +675,4 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
   - 讀不到鏈上：`{known:false, authorized:null, valid_until:null, days_left:null, renewable:false}`。
   - 已到期：`{known:true, authorized:false, valid_until:null, days_left:null, renewable:true}`。
   - 只有 `authorized === false` 才顯示「已到期」。
+- **R20（主線程版面檢查發現，2026-12-24）**：登入有效但瀏覽器錢包未連接時，「重新授權」按鈕原本只是反灰、沒有說明。裁決：`status === "disconnected"` 時按鈕改為「重新連接錢包」（沿用 onboarding `ReconnectGate` 的 `useWalletLogin({ connectOnly: true })`＋`WalletPicker`），連上後變回「重新授權」，不自動接著簽；頁面載入還原連線期間維持 disabled、不閃字。不加說明句、不加警示樣式。理由：授權到期的客戶最可能就是隔很久才回來、錢包上鎖的人；按不下去又沒說明等於一鍵續簽不存在。屬 plan 未涵蓋的 UI 細節、可逆，主線程裁決後於回報中交代（Task 10-fix4）。既有的其他儀表板簽名動作（設定頁、全部平倉）在同一情境的行為不在本 plan 範圍。
