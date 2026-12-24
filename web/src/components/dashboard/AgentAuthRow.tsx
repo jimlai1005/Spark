@@ -1,7 +1,8 @@
 "use client";
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-import { useAccount } from "wagmi";
+import { useAccount, useConnectorClient, useSwitchChain } from "wagmi";
+import { arbitrum } from "wagmi/chains";
 import { WalletPicker } from "@/components/WalletPicker";
 import {
   ApiError, postAgentRenewalConfirm, postAgentRenewalPayload,
@@ -76,7 +77,12 @@ export function AgentAuthRow({
   const c = COPY.dashboard.status;
   const queryClient = useQueryClient();
   const { signRaw, chainId, ready } = useSignTypedData();
-  const { status: walletStatus } = useAccount();
+  const { status: walletStatus, chainId: accountChainId } = useAccount();
+  // 與 useSignTypedData 內是同一筆 query（不會多發請求）；錢包停在 wagmi 未設定的鏈時它會
+  // 丟 ConnectorChainMismatchError，而全站 query 不重試、永不過期，錯誤會一直留著（R21）。
+  const { isError: clientIsError, refetch: refetchClient } = useConnectorClient();
+  const { switchChainAsync } = useSwitchChain();
+  const signable = ready && Boolean(chainId);
   // server session 仍有效、只是瀏覽器錢包上鎖／未連接：只連錢包、不重簽（同 wizard/ReconnectGate）。
   const login = useWalletLogin({ connectOnly: true });
   const [phase, setPhase] = useState<Phase>({ t: "idle" });
@@ -91,6 +97,19 @@ export function AgentAuthRow({
       timerRef.current = null;
     };
   }, []);
+  const [switching, setSwitching] = useState(false);
+  const [switchFailed, setSwitchFailed] = useState(false);
+  // 客戶自己在錢包切鏈：只在 chainId 變動、且 client query 處於錯誤時重抓一次（不會無限重抓）。
+  const prevChainRef = useRef(accountChainId);
+  useEffect(() => {
+    if (prevChainRef.current === accountChainId) return;
+    prevChainRef.current = accountChainId;
+    if (clientIsError) void refetchClient();
+  }, [accountChainId, clientIsError, refetchClient]);
+  // 變成可簽時清掉「切換失敗」提示，避免日後再被擋時舊提示冒出來。
+  useEffect(() => {
+    if (signable) setSwitchFailed(false);
+  }, [signable]);
   const sleep = (ms: number) =>
     new Promise<void>((resolve) => {
       timerRef.current = setTimeout(() => {
@@ -179,6 +198,23 @@ export function AgentAuthRow({
     }
   }
 
+  /** 只做一件事：切到 Arbitrum 並重抓 client；不簽名、不自動接著續簽。 */
+  async function handleSwitchChain() {
+    setSwitchFailed(false);
+    setSwitching(true);
+    let failed = false;
+    try {
+      await switchChainAsync({ chainId: arbitrum.id });
+      const r = await refetchClient();
+      if (r?.isError) failed = true;
+    } catch {
+      failed = true;
+    }
+    if (!aliveRef.current) return;
+    setSwitching(false);
+    if (failed) setSwitchFailed(true);
+  }
+
   async function handleRetrySubmit(retry: () => Promise<HlSubmitResult>) {
     setPhase({ t: "busy" });
     const res = await retry();
@@ -206,10 +242,11 @@ export function AgentAuthRow({
   // 確認中（含慢速輪詢期間）也不可再按：再按一次會備出新金鑰（撞 E7）。
   const lockButton = busy || phase.t === "confirming";
   const showButton = agent.known && agent.renewable;
-  const signable = ready && Boolean(chainId);
   // 只在「錢包確定未連接」且不在簽名／確認流程中時，按鈕改為重新連接；
   // connecting／reconnecting（頁面剛載入還原連線）維持原樣，避免文字閃動。
   const needReconnect = !signable && walletStatus === "disconnected" && !lockButton;
+  // 錢包已連線、卻簽不了、且 connector client 報錯（網路不是 wagmi 設定的鏈）：給「切換到 Arbitrum」。
+  const chainBlocked = walletStatus === "connected" && !signable && clientIsError && !lockButton;
 
   return (
     <div className="dash-agent-row">
@@ -224,15 +261,28 @@ export function AgentAuthRow({
             disabled={
               needReconnect
                 ? !loginAddress || login.phase !== "idle"
-                : !signable || !loginAddress || lockButton
+                : chainBlocked
+                  ? !loginAddress || switching
+                  : !signable || !loginAddress || lockButton
             }
-            onClick={() => void (needReconnect ? login.start() : handleRenew())}
+            onClick={() => void (
+              needReconnect ? login.start() : chainBlocked ? handleSwitchChain() : handleRenew()
+            )}
           >
-            {busy ? c.renewBusy : needReconnect ? c.reconnectBtn : c.renewBtn}
+            {busy
+              ? c.renewBusy
+              : needReconnect ? c.reconnectBtn : chainBlocked ? c.switchChainBtn : c.renewBtn}
           </button>
         )}
       </div>
-      {login.error && <p className="dash-agent-note" role="status">{login.error}</p>}
+      {login.error && (
+        <p className="dash-agent-note" role="status">
+          {login.error === COPY.login.noWallet ? login.error : c.reconnectFailed}
+        </p>
+      )}
+      {switchFailed && chainBlocked && (
+        <p className="dash-agent-note" role="status">{c.switchChainFailed}</p>
+      )}
       {login.pickerOpen && (
         <WalletPicker
           candidates={login.candidates}

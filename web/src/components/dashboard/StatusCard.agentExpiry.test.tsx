@@ -12,7 +12,11 @@ vi.mock("@/lib/useSignTypedData", () => ({
   useSignTypedData: () => ({ signRaw: vi.fn(), chainId: 42161, ready: true }),
 }));
 // AgentAuthRow 的重新連接路徑需要 wagmi 與 useWalletLogin；本檔不測它，只給「已連線」的預設。
-vi.mock("wagmi", () => ({ useAccount: () => ({ status: "connected" }) }));
+vi.mock("wagmi", () => ({
+  useAccount: () => ({ status: "connected", chainId: 42161 }),
+  useConnectorClient: () => ({ isError: false, refetch: vi.fn() }),
+  useSwitchChain: () => ({ switchChainAsync: vi.fn() }),
+}));
 vi.mock("@/lib/useWalletLogin", () => ({
   useWalletLogin: () => ({
     phase: "idle", error: null, pickerOpen: false, candidates: [],

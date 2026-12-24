@@ -20,6 +20,9 @@ const postAgentRenewalConfirm = vi.fn();
 let chainIdMock: number | undefined = 42161;
 let readyMock = true;
 let walletStatusMock: "connected" | "disconnected" | "connecting" | "reconnecting" = "connected";
+let clientIsErrorMock = false;
+const clientRefetch = vi.fn();
+const switchChainAsync = vi.fn();
 const loginStart = vi.fn();
 const loginChoose = vi.fn();
 const loginCancelPicker = vi.fn();
@@ -35,7 +38,14 @@ vi.mock("@/lib/useSignTypedData", () => ({
     ready: readyMock,
   }),
 }));
-vi.mock("wagmi", () => ({ useAccount: () => ({ status: walletStatusMock }) }));
+vi.mock("wagmi", () => ({
+  useAccount: () => ({ status: walletStatusMock, chainId: chainIdMock }),
+  useConnectorClient: () => ({
+    isError: clientIsErrorMock,
+    refetch: (...a: unknown[]) => clientRefetch(...a),
+  }),
+  useSwitchChain: () => ({ switchChainAsync: (...a: unknown[]) => switchChainAsync(...a) }),
+}));
 vi.mock("@/lib/useWalletLogin", () => ({
   useWalletLogin: () => ({
     ...loginMock,
@@ -112,6 +122,9 @@ beforeEach(() => {
   chainIdMock = 42161;
   readyMock = true;
   walletStatusMock = "connected";
+  clientIsErrorMock = false;
+  clientRefetch.mockImplementation(async () => ({ isError: false }));
+  switchChainAsync.mockImplementation(async () => undefined);
   loginMock.phase = "idle";
   loginMock.error = null;
   loginMock.pickerOpen = false;
@@ -582,9 +595,9 @@ describe("AgentAuthRow — 錢包未連接時的重新連接（裁決 R20，Task
 
   it("(e) login.error 有值 → 以 role=status 顯示；為 null 時不顯示", () => {
     disconnect();
-    loginMock.error = "連線失敗，請再試一次";
+    loginMock.error = COPY.login.noWallet; // J2：只有 noWallet 照原字串顯示
     renderRow(EXPIRED);
-    expect(screen.getByRole("status")).toHaveTextContent("連線失敗，請再試一次");
+    expect(screen.getByRole("status")).toHaveTextContent(COPY.login.noWallet);
   });
 
   it("(e2) login.error 為 null → 沒有 status 區塊", () => {
@@ -640,5 +653,259 @@ describe("AgentAuthRow — 錢包未連接時的重新連接（裁決 R20，Task
   it("reconnectBtn 在 ZH／EN 的文案", () => {
     expect(COPY.dashboard.status.reconnectBtn).toBe("重新連接錢包");
     expect(COPY_EN.dashboard.status.reconnectBtn).toBe("Reconnect wallet");
+  });
+});
+
+describe("AgentAuthRow — 網路不對時切換到 Arbitrum（裁決 R21，Task 10-fix5）", () => {
+  const badGateway = () => new ApiError("upstream", "bad gateway", 502, "bad gateway");
+  const tree = (a: DashboardAgentAuthz, slowRetryDelayMs = 3_600_000) => (
+    <QueryClientProvider client={qc}>
+      <AgentAuthRow agent={a} loginAddress={LOGIN} retryDelayMs={1} slowRetryDelayMs={slowRetryDelayMs} />
+    </QueryClientProvider>
+  );
+  /** 錢包停在 wagmi 未設定的鏈（例如 HyperEVM 999）：已連線、有 chainId、client query 報錯、簽不了。 */
+  const wrongChain = (chain = 999) => {
+    walletStatusMock = "connected";
+    chainIdMock = chain;
+    readyMock = false;
+    clientIsErrorMock = true;
+  };
+  const switchName = c.switchChainBtn;
+
+  it("(a) chainBlocked → 「切換到 Arbitrum」可按、無 note；按下只切鏈＋refetch，不簽、不打 payload", async () => {
+    wrongChain();
+    renderRow(EXPIRED);
+    const btn = screen.getByRole("button", { name: switchName });
+    expect(btn).toBeEnabled();
+    expect(screen.queryByRole("button", { name: c.renewBtn })).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
+    await userEvent.click(btn);
+    await waitFor(() => expect(clientRefetch).toHaveBeenCalledTimes(1));
+    expect(switchChainAsync).toHaveBeenCalledTimes(1);
+    expect(switchChainAsync).toHaveBeenCalledWith({ chainId: 42161 });
+    expect(switchChainAsync.mock.invocationCallOrder[0])
+      .toBeLessThan(clientRefetch.mock.invocationCallOrder[0]);
+    expect(postAgentRenewalPayload).toHaveBeenCalledTimes(0);
+    expect(signRaw).toHaveBeenCalledTimes(0);
+    expect(submitToHl).toHaveBeenCalledTimes(0);
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("(b) 切換後 mock 變可簽並 rerender：變回「重新授權」可按；此時按下才續簽（payload 1 次）", async () => {
+    wrongChain();
+    const { rerender } = renderRow(EXPIRED);
+    await userEvent.click(screen.getByRole("button", { name: switchName }));
+    await waitFor(() => expect(clientRefetch).toHaveBeenCalledTimes(1));
+    chainIdMock = 42161;
+    readyMock = true;
+    clientIsErrorMock = false;
+    rerender(tree(EXPIRED));
+    const btn = screen.getByRole("button", { name: c.renewBtn });
+    expect(btn).toBeEnabled();
+    expect(screen.queryByRole("button", { name: switchName })).toBeNull();
+    expect(postAgentRenewalPayload).toHaveBeenCalledTimes(0);
+    await userEvent.click(btn);
+    expect(await screen.findByText(c.renewDone)).toBeInTheDocument();
+    expect(postAgentRenewalPayload).toHaveBeenCalledTimes(1);
+    expect(switchChainAsync).toHaveBeenCalledTimes(1);
+  });
+
+  it("(c) switchChainAsync reject → 顯示 switchChainFailed、按鈕仍是切換可按；再按一次時提示先消失", async () => {
+    wrongChain();
+    switchChainAsync.mockRejectedValueOnce(new Error("user rejected"));
+    renderRow(EXPIRED);
+    await userEvent.click(screen.getByRole("button", { name: switchName }));
+    expect(await screen.findByRole("status")).toHaveTextContent(c.switchChainFailed);
+    expect(screen.getByRole("button", { name: switchName })).toBeEnabled();
+    expect(clientRefetch).toHaveBeenCalledTimes(0);
+    let release: () => void = () => {};
+    switchChainAsync.mockImplementationOnce(() => new Promise<void>((r) => { release = r; }));
+    await userEvent.click(screen.getByRole("button", { name: switchName }));
+    expect(screen.queryByRole("status")).toBeNull(); // 進行中：提示已清掉
+    release();
+    await waitFor(() => expect(clientRefetch).toHaveBeenCalledTimes(1));
+  });
+
+  it("(c2) refetch 後仍 isError → 同樣顯示 switchChainFailed", async () => {
+    wrongChain();
+    clientRefetch.mockImplementation(async () => ({ isError: true }));
+    renderRow(EXPIRED);
+    await userEvent.click(screen.getByRole("button", { name: switchName }));
+    expect(await screen.findByRole("status")).toHaveTextContent(c.switchChainFailed);
+    expect(screen.getByRole("button", { name: switchName })).toBeEnabled();
+  });
+
+  it("(c3) 失敗後變成可簽 → 提示清掉；之後再被擋也不冒出舊提示", async () => {
+    wrongChain();
+    switchChainAsync.mockRejectedValueOnce(new Error("x"));
+    const { rerender } = renderRow(EXPIRED);
+    await userEvent.click(screen.getByRole("button", { name: switchName }));
+    expect(await screen.findByRole("status")).toHaveTextContent(c.switchChainFailed);
+    chainIdMock = 42161; readyMock = true; clientIsErrorMock = false;
+    rerender(tree(EXPIRED));
+    expect(screen.queryByRole("status")).toBeNull();
+    wrongChain();
+    rerender(tree(EXPIRED));
+    expect(screen.getByRole("button", { name: switchName })).toBeEnabled();
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("(c4) 失敗後 client 回到載入中（ready=false、isError=false）→ 不再顯示 switchChainFailed、按鈕回到 disabled 的「重新授權」", async () => {
+    wrongChain();
+    switchChainAsync.mockRejectedValueOnce(new Error("x"));
+    const { rerender } = renderRow(EXPIRED);
+    await userEvent.click(screen.getByRole("button", { name: switchName }));
+    expect(await screen.findByRole("status")).toHaveTextContent(c.switchChainFailed);
+    clientIsErrorMock = false; // 重抓進行中：非錯誤、尚未就緒
+    rerender(tree(EXPIRED));
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.getByRole("button", { name: c.renewBtn })).toBeDisabled();
+  });
+
+  it("(d) 切換進行中（switchChainAsync 未 resolve）→ 按鈕 disabled", async () => {
+    wrongChain();
+    let release: () => void = () => {};
+    switchChainAsync.mockImplementation(() => new Promise<void>((r) => { release = r; }));
+    renderRow(EXPIRED);
+    await userEvent.click(screen.getByRole("button", { name: switchName }));
+    expect(screen.getByRole("button", { name: switchName })).toBeDisabled();
+    release();
+    await waitFor(() => expect(screen.getByRole("button", { name: switchName })).toBeEnabled());
+  });
+
+  it("(d2) loginAddress 為空 → 切換鈕 disabled", () => {
+    wrongChain();
+    render(
+      <QueryClientProvider client={qc}>
+        <AgentAuthRow agent={EXPIRED} loginAddress="" />
+      </QueryClientProvider>,
+    );
+    expect(screen.getByRole("button", { name: switchName })).toBeDisabled();
+  });
+
+  it("(e) 已連線、ready=false、isError=false（載入瞬間）→「重新授權」disabled、無切換鈕、無 note", () => {
+    readyMock = false;
+    clientIsErrorMock = false;
+    renderRow(EXPIRED);
+    expect(screen.getByRole("button", { name: c.renewBtn })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: switchName })).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("(e2) 可簽但 client query 殘留 isError → 仍是「重新授權」，沒有切換鈕", () => {
+    clientIsErrorMock = true;
+    renderRow(EXPIRED);
+    expect(screen.getByRole("button", { name: c.renewBtn })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: switchName })).toBeNull();
+  });
+
+  it("(e3) 未連接（disconnected）即使 isError → 是重新連接而非切換", () => {
+    walletStatusMock = "disconnected"; chainIdMock = undefined; readyMock = false;
+    clientIsErrorMock = true;
+    renderRow(EXPIRED);
+    expect(screen.getByRole("button", { name: c.reconnectBtn })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: switchName })).toBeNull();
+  });
+
+  it("(f) chainId 999→42161 且 client 仍 isError → refetch 1 次；chainId 不變的 rerender 不呼叫", () => {
+    wrongChain(999);
+    const { rerender } = renderRow(EXPIRED);
+    expect(clientRefetch).toHaveBeenCalledTimes(0);
+    rerender(tree(EXPIRED));
+    expect(clientRefetch).toHaveBeenCalledTimes(0);
+    chainIdMock = 42161; // 客戶自己在錢包切鏈；client 仍是錯誤狀態（尚未重抓）
+    rerender(tree(EXPIRED));
+    expect(clientRefetch).toHaveBeenCalledTimes(1);
+    rerender(tree(EXPIRED));
+    rerender(tree(EXPIRED));
+    expect(clientRefetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("(f2) chainId 變動但 client 非錯誤 → 不 refetch", () => {
+    walletStatusMock = "connected"; chainIdMock = 42161; readyMock = true; clientIsErrorMock = false;
+    const { rerender } = renderRow(EXPIRED);
+    chainIdMock = 1;
+    rerender(tree(EXPIRED));
+    expect(clientRefetch).toHaveBeenCalledTimes(0);
+  });
+
+  it("(g) 簽完進入確認中後 mock 切成 ready=false＋isError=true → 按鈕仍是「重新授權」disabled", async () => {
+    postAgentRenewalConfirm.mockRejectedValue(badGateway());
+    const { rerender } = renderRow(EXPIRED, { slowRetryDelayMs: 20 });
+    await userEvent.click(screen.getByRole("button", { name: c.renewBtn }));
+    expect(await screen.findByText(c.renewConfirming)).toBeInTheDocument();
+    readyMock = false;
+    clientIsErrorMock = true;
+    rerender(tree(EXPIRED, 20));
+    expect(screen.getByRole("button", { name: c.renewBtn })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: switchName })).toBeNull();
+    expect(switchChainAsync).toHaveBeenCalledTimes(0);
+  });
+
+  it.each([
+    ["renewable:false", agent({ renewable: false })],
+    ["known:false", { known: false, authorized: null, valid_until: null, days_left: null, renewable: true } as DashboardAgentAuthz],
+  ])("(h) chainBlocked 但 %s → 沒有任何按鈕", (_n, a) => {
+    wrongChain();
+    renderRow(a);
+    expect(screen.queryByRole("button", { name: switchName })).toBeNull();
+    expect(screen.queryByRole("button", { name: c.renewBtn })).toBeNull();
+    expect(screen.queryByRole("button", { name: c.renewBusy })).toBeNull();
+  });
+
+  it("(i) J2：noWallet 照原字串；rejected／loginFailed 一律顯示 reconnectFailed 且找不到原字串", () => {
+    walletStatusMock = "disconnected"; chainIdMock = undefined; readyMock = false;
+    loginMock.error = COPY.login.noWallet;
+    const { rerender } = renderRow(EXPIRED);
+    expect(screen.getByRole("status")).toHaveTextContent(COPY.login.noWallet);
+    expect(screen.queryByText(c.reconnectFailed)).toBeNull();
+    for (const raw of [COPY.login.rejected, COPY.login.loginFailed]) {
+      loginMock.error = raw;
+      rerender(tree(EXPIRED));
+      expect(screen.getByRole("status")).toHaveTextContent(c.reconnectFailed);
+      expect(screen.queryByText(raw)).toBeNull();
+    }
+  });
+
+  it("(j) busy（payload 未回來）期間錢包變 disconnected → 按鈕仍 disabled、文字 renewBusy、login.start 0 次", async () => {
+    let release: (v: unknown) => void = () => {};
+    postAgentRenewalPayload.mockImplementation(() => new Promise((r) => { release = r; }));
+    const { rerender } = renderRow(EXPIRED);
+    await userEvent.click(screen.getByRole("button", { name: c.renewBtn }));
+    expect(screen.getByRole("button", { name: c.renewBusy })).toBeDisabled();
+    walletStatusMock = "disconnected"; chainIdMock = undefined; readyMock = false;
+    rerender(tree(EXPIRED));
+    expect(screen.getByRole("button", { name: c.renewBusy })).toBeDisabled();
+    expect(screen.queryByText(c.reconnectBtn)).toBeNull();
+    expect(loginStart).toHaveBeenCalledTimes(0);
+    release({ typed_data: TD, agent_address: "0x" + "2".repeat(40), valid_until: "2027-06-20T12:00:00Z" });
+  });
+
+  it("(k) 快速階段 409 no_agent → invalidateQueries 至少 1 次且在 confirm 之後", async () => {
+    postAgentRenewalConfirm.mockImplementation(async () => {
+      calls.push("confirm");
+      throw new ApiError("client", "no agent", 409, "no agent", undefined, "no_agent");
+    });
+    renderRow(EXPIRED);
+    await userEvent.click(screen.getByRole("button", { name: c.renewBtn }));
+    expect(await screen.findByText(c.renewPending)).toBeInTheDocument();
+    const ci = calls.indexOf("confirm");
+    const ii = calls.indexOf("invalidate");
+    expect(ci).toBeGreaterThanOrEqual(0);
+    expect(ii).toBeGreaterThan(ci);
+    expect(qc.invalidateQueries).toHaveBeenCalled();
+  });
+
+  it("三個新文案在 ZH／EN 的字串", () => {
+    expect(COPY.dashboard.status.switchChainBtn).toBe("切換到 Arbitrum");
+    expect(COPY_EN.dashboard.status.switchChainBtn).toBe("Switch to Arbitrum");
+    expect(COPY.dashboard.status.switchChainFailed)
+      .toBe("未能切換網路。請在錢包中手動切換到 Arbitrum，本頁會自動更新。");
+    expect(COPY_EN.dashboard.status.switchChainFailed).toBe(
+      "Couldn't switch networks. Please switch to Arbitrum in your wallet; this page will update automatically.");
+    expect(COPY.dashboard.status.reconnectFailed)
+      .toBe("錢包尚未連接。準備好後再點一次「重新連接錢包」即可。");
+    expect(COPY_EN.dashboard.status.reconnectFailed)
+      .toBe("Wallet not connected yet. When you're ready, click “Reconnect wallet” again.");
   });
 });
