@@ -659,6 +659,7 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 - （R14 殘留）`run_cycle` 執行期間剛好跨過到期時刻：第二次視窗判定已不成立，該輪若開了新倉不會被平。
 - `agent_expiry` 鎖期間，既有熔斷路徑會發「只能人工處理」「re-arm＝人工刪除該檔」兩則訊息，對這個原因不適用；本次不改 `loop.py`／`killswitch.py` 的既有文字，只在 RUNBOOK 註明。要改文字需使用者同意動核心迴圈。
 
+- （第五輪觀察 2，既有行為、本 plan 未改變）頁面載入時錢包在 arbitrum／mainnet（wagmi 已拿到 client），之後錢包才移到別的鏈（例如 999）：按鈕仍是可按的「重新授權」，會直接以該鏈的 chainId 簽名送出（不會出現「切換到 Arbitrum」）。後端是刻意取錢包當下的鏈當 `signatureChainId`（`src/spark/publicapi/approvals.py`），SDK 註解寫任何鏈皆可，但**沒有主網實證**；若 HL 拒收，客戶會看到 HL 回的錯誤訊息（不碰錢，切回 Arbitrum 再按即可）。R21「不在未經實證的鏈上簽」只涵蓋「載入時就在錯的鏈」那一半。
 - （第四輪 W-1 的同根因，既有行為、不在本 plan 範圍）onboarding 的 `StepSign` 在錢包停在 arbitrum／mainnet 以外的鏈時同樣簽不了（`useConnectorClient` 報 `ConnectorChainMismatchError`）；本 plan 只處理儀表板續簽列（R21）。
 - （R17 殘留；第三輪審核 S-B 更正觸發條件）前端慢速輪詢（約 2 分鐘）用完、顯示「鏈上尚未確認」時，元件自己那次重新整理儀表板就會把續簽前的狀態寫進快取（不需要另有一次一般的儀表板讀取）；新位址若在這之後才上鏈，畫面最多再舊 300 秒，之後下一次讀取會自行轉正。
 - （第二輪觀察）金鑰服務長期壞掉、鏈上清單非空、我方代理已到期：儀表板顯示「—」而非「已到期」，也沒有按鈕（金鑰服務壞著本來就無法續簽）；引擎有自己的讀取路徑，照樣發 `agent_unauthorized`。
@@ -694,6 +695,8 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 | 10-fix4 | 完成（主線程驗收時補一條測試） | `b26c352`（fix）、`6feef34`（主線程補測） | `npm test` 86 檔 944 passed／typecheck 無錯／後端零改動（commit 只動四個 web 檔；`StatusCard.agentExpiry.test.tsx` 只補 mock）／產品 diff 已讀（`useWalletLogin` 的 `connectOnly` 路徑不簽 SIWE、不清 query 快取、mount 時無副作用）／主線程親做 8 個變異：6 個被抓到，1 個等價（按重連時多呼叫 `handleRenew`——未連線時 `chainId` 為空，函式開頭即返回），1 個存活（可簽判定不看 `ready`）補測 `6feef34` 後被抓到／**真實頁面實看**（本機正式 build、API 模擬、無錢包的 headless Chromium，中英文 × 1280／390 × 剩 2 天／已到期共 8 組）：按鈕顯示「重新連接錢包」且可按、按下後出現中性灰字「未偵測到瀏覽器錢包…」、沒有任何 POST、無橫向捲動；原 `shot.mjs` 全部案例重跑 `BAD: []`。**未驗**：真的有錢包擴充套件時的連線→變回「重新授權」→簽名整段（只有單元測試） |
 | 10 第四輪 | 0 Critical／**1 Warning**／3 Suggestion（範圍 `db010f5..a2e185d`；第三輪 S-A／S-B／S-C 確認已修；reviewer 用真 wagmi＋假錢包實跑 9 支探針、做 34 個變異存活 6 個＝4 等價＋2 測試缺口）；主線程親跑 `probes4/run_probe4.sh`，W-1 重現（錢包在 999／8453 鏈時按鈕永遠 disabled、切回 42161 也不恢復） → 修正中（Task 10-fix5）。另：主線程以假錢包在真實頁面實走續簽三情境（很快確認／慢速輪詢後確認／一直未確認），畫面與送出內容皆符合預期（`scratchpad/agent-row/shot4.mjs`） | | 報告：`docs/superpowers/research/2026-12-24-agent-expiry-review-round4.md` |
 | 10-fix5 | 完成 | `574fba5` | `npm test` 86 檔 964 passed／typecheck 無錯／後端零改動（`git diff --stat a2e185d -- src tests scripts deploy` 為空）／產品 diff 已讀／主線程親做 12 個變異：11 個被抓到，1 個等價（重連與切換網路兩個標籤的判斷順序——兩者條件互斥）／第四輪探針重跑：錢包在 999／8453 鏈時按鈕現為「切換到 Arbitrum」可按、錢包切回 42161 後自動變回可按的「重新授權」／**真實頁面實走**（本機正式 build、真 wagmi、假錢包起始於 999 鏈、API 與 HL 全模擬、無對外請求）：(A) 按「切換到 Arbitrum」→「重新授權」→ 簽 1 次 → 已更新授權；(B) 在錢包端自行切鏈 → 按鈕自動變回「重新授權」（`wallet_switchEthereumChain` 0 次）；(C) 切換被拒 → 出現中性提示、按鈕仍可按 → 再按成功後提示消失；三情境切換階段皆無 payload／簽名呼叫，送出的 approveAgent 內容與簽章核對無誤／回歸：`shot4.mjs`（Arbitrum 錢包三情境）、`shot3.mjs`、`shot.mjs` 全部同前（`BAD: []`） |
+| 10 第五輪 | **0 Critical／0 Warning／1 Suggestion**（範圍 `a2e185d..74eac63`；第四輪 W-1、S-1、S-2、S-3 確認已修；reviewer 用真 wagmi＋假錢包實跑 13 支探針、做 32 個變異存活 4 個＝3 等價＋1 個實務上走不到的測試缺口）；主線程親跑 `probes5/run_probe5.sh`，S-1（R11）重現 | | 報告：`docs/superpowers/research/2026-12-24-agent-expiry-review-round5.md` |
+| 10-fix6 | 完成（主線程自行小修一行，未再送審） | 見 git log（fix） | 第五輪 S-1：`login.error` 的提示只在仍需重新連接（`needReconnect`）時顯示——拿掉修正新測試 (i2) 失敗；`probes5` R11 重跑：錢包從別的路徑連上後提示消失、續簽完成後只剩「已更新授權」／`npm test` 86 檔 965 passed／typecheck 無錯。第五輪觀察 2 記入 §7 |
 
 ### 主線程裁決記錄
 
