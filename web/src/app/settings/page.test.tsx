@@ -546,6 +546,29 @@ describe("SettingsPage — 熔斷提示（HaltedNotice）", () => {
     expect(screen.queryByText(h.agentExpiryNote, { exact: false })).toBeNull();
   });
 
+  // Task 10-fix1 F6：其他原因的既有呈現一律不動——尤其 owner_close 不得被當成授權到期
+  // （那會告訴「平倉並撤銷」的客戶「重新授權會自動恢復」，與事實相反）。
+  it.each([
+    ["owner_close", false, null],
+    ["cost_breach", true, "2026-12-24T14:00:00+00:00"],
+    ["total_drawdown", true, "2026-12-24T14:00:00+00:00"],
+  ] as const)("(k) reason=%s 既有呈現不變：alert 框、原因列、無授權到期提示、恢復按鈕依 resumable", async (reason, resumable, resumeAt) => {
+    getMyRisk.mockResolvedValue(riskResp({ halted: haltedOf(reason, resumable, resumeAt) }));
+    render(wrap(<SettingsPage />));
+    expect(await screen.findByText(h.title)).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+    expect(screen.getByText(new RegExp(`${h.reasonLabel}: ${reason}`))).toBeInTheDocument();
+    expect(screen.queryByText(h.agentExpiryNote, { exact: false })).toBeNull();
+    expect(screen.queryByRole("link", { name: h.agentExpiryLink })).toBeNull();
+    if (resumable) {
+      expect(screen.getByRole("button", { name: h.resumeButton })).toBeInTheDocument();
+      expect(screen.getByText(new RegExp(h.resumeAtLabel))).toBeInTheDocument();
+    } else {
+      expect(screen.queryByText(h.resumeButton)).toBeNull();
+      expect(screen.getByText(h.noAutoResume)).toBeInTheDocument();
+    }
+  });
+
   it("(k) reason=drawdown 既有呈現不變：alert 框、預計自動恢復時間、恢復按鈕", async () => {
     getMyRisk.mockResolvedValue(riskResp({ halted: haltedOf("drawdown", true, "2026-12-24T14:00:00+00:00") }));
     render(wrap(<SettingsPage />));

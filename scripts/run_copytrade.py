@@ -963,6 +963,20 @@ def main(argv: list[str] | None = None) -> None:
                 _append_shadow(ex.records[start:], shadow_dir)
             if agent_watch is not None and agent_rejected_in(ex.records[start:]):
                 agent_force[0] = True
+            # ⭐ U5 第二次判定（plan R14／Task 10-fix1 F2）：開頭那次只看得到「進 cycle 時」
+            # 的鎖。帶著別種原因的鎖（回撤／成本熔斷）進入平倉視窗時，開頭那次因 `is_tripped`
+            # 而略過觸發；之後 `risk_applier.consume_unlock_request` 或 `run_cycle` 內的
+            # `auto_rearm_if_cooled_down` 可能在同一輪把鎖解開並照常跟單——最後 15 分鐘內
+            # 開了新倉，最壞（解鎖落在到期前最後一輪）新倉在授權失效後無人管理。`run_cycle`
+            # 不得改（plan §4），所以在它之後再判一次：此輪若有新倉，當輪就收掉並上
+            # `agent_expiry` 鎖。`handle_agent_expiry` 冪等（已上鎖不重複平倉、視窗外不動作、
+            # 同一個 agent_view），`now_ms` 重取牆鐘。殘留（接受）：`run_cycle` 執行期間剛好
+            # 跨過到期時刻時，這裡已不在視窗內。
+            if agent_watch is not None:
+                handle_agent_expiry(agent_view, state_root=state_root, notifier=notifier,
+                                    wind_down=expiry_wind_down,
+                                    now_ms=int(_now_s() * 1000),
+                                    flatten_enabled=copy_settings.agent_expiry_flatten)
             # 三種正常結局分開回報：`tripped`（kill switch 已跳，零動作）、`ok`
             # （本輪真的下了單）、`no_action`（跑完但無事可做——絕大多數 cycle）。
             # 合成一個「成功」會讓面板分不出「引擎在跟單」與「引擎已熔斷但還活著」。

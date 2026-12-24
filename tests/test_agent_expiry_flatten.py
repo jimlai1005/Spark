@@ -510,13 +510,16 @@ def test_wind_down_exception_is_loud_and_retried(world, monkeypatch):
     world.start()
     rep = world.run()                                          # 不得 raise
     assert rep is not None and world.run_cycle_calls == 1      # run_cycle 照跑（D6 精神）
-    assert len(calls) == 1
+    # R16（plan 2026-12-24）：收尾在寫下鎖之前就失敗 → 本輪 run_cycle 是在「未上鎖」下跑的，
+    # 可能在最後 15 分鐘內開了倉；cycle 結束前的第二次判定（R14）因此會**同一輪再試一次**。
+    # 收尾是撤單＋reduce-only 平倉，重試安全；每次失敗都要大聲（正式環境靠 dedup_key 去重）。
+    assert len(calls) == 2
     crit = [r for r in world.notifier.records
             if r[0] == "critical" and r[3] == "agent_expiry_wind_down_failed"]
-    assert len(crit) == 1 and "panic" in crit[0][2]
+    assert len(crit) == 2 and all("panic" in c[2] for c in crit)
     world.now += 10
     world.run()
-    assert len(calls) == 2                                     # 仍未熔斷 → 下一輪再試
+    assert len(calls) == 4                                     # 仍未熔斷 → 下一輪再試（同樣兩次）
 
 
 # ── 11 ────────────────────────────────────────────────────────────────
@@ -535,3 +538,151 @@ def test_11_agent_expiry_is_never_rearmed_by_existing_paths(tmp_path):
     _write_arm(tmp_path, "drawdown")
     assert auto_rearm_if_cooled_down(tmp_path, settings, n, now_s=far) is True
     assert not arm.exists()
+
+
+# ══ Task 10-fix1（第一輪審核修正）══════════════════════════════════════════
+# F2（W1／R14）：run_cycle 之後再判一次到期視窗。F3（W2）：到期時刻取自使用中那把位址。
+#
+#  F2 (a) 剩 600 秒＋冷靜期早已屆滿的 drawdown 鎖 → 第一輪結束即 agent_expiry 鎖、收尾恰一次
+#         → test_f2_a_cooled_down_drawdown_lock_in_window_becomes_expiry_lock_same_cycle
+#     (b) 視窗內 leader_revoked 鎖 → 鎖逐位元組不變、沒有收尾
+#         → test_f2_b_non_rearmable_lock_in_window_is_untouched
+#     (c) 視窗外一般 cycle → 兩次判定、無 killswitch critical、不上鎖
+#         → test_f2_c_outside_window_two_judgements_no_alert_no_lock
+#     (d) 開頭就觸發 → 整輪收尾恰一次 → test_f2_d_trigger_at_start_flattens_exactly_once
+#     (e) flatten 關閉的 (a) → 不上 agent_expiry 鎖
+#         → test_f2_e_flag_off_does_not_lock_after_rearm
+#  F3 兩個順序（陌生代理在前／在後）→ test_f3_engine_expiry_comes_from_our_in_use_agent
+
+def _write_cooled_down_drawdown_arm(root):
+    """tripped_at 在 30 天前的 drawdown 鎖：冷靜期早已屆滿，run_cycle 內的
+    `auto_rearm_if_cooled_down` 會在這一輪把它解開（審核者重現腳本的同一種佈置）。"""
+    from datetime import datetime, timedelta, timezone
+    p = root / ARM_FILE_RELPATH
+    p.parent.mkdir(parents=True, exist_ok=True)
+    old = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+    p.write_text(json.dumps({"tripped_at": old, "current": "0", "peak": "0",
+                             "drawdown_pct": "0", "reason": "drawdown",
+                             "phase": "complete"}))
+    return p
+
+
+def _count_trips_and_judgements(monkeypatch):
+    """包住 `rc.trip`（收尾＝trip）與 `rc.handle_agent_expiry`，回計數器。須在 start() 之前呼叫。"""
+    counts = {"trip": 0, "judge": 0}
+    real_trip, real_handle = rc.trip, rc.handle_agent_expiry
+
+    def _trip(*a, **k):
+        counts["trip"] += 1
+        return real_trip(*a, **k)
+
+    def _handle(*a, **k):
+        counts["judge"] += 1
+        return real_handle(*a, **k)
+
+    monkeypatch.setattr(rc, "trip", _trip)
+    monkeypatch.setattr(rc, "handle_agent_expiry", _handle)
+    return counts
+
+
+def test_f2_a_cooled_down_drawdown_lock_in_window_becomes_expiry_lock_same_cycle(
+        world, monkeypatch):
+    counts = _count_trips_and_judgements(monkeypatch)
+    world.list_agents(world.active, vu_ms=world.vu_ms(600))
+    arm = _write_cooled_down_drawdown_arm(world.state_root)
+    world.start()
+    world.run()
+
+    # ⭐ 第一輪結束時：drawdown 鎖已被 run_cycle 內的自動恢復解開，同一輪又被第二次判定
+    # 換成 agent_expiry 鎖；收尾恰一次，撤單與 reduce-only 平倉真的發生。
+    assert arm.exists() and world.arm()["reason"] == "agent_expiry"
+    assert counts["trip"] == 1
+    assert len(world.cancels) == 2 and len(world.closes) == 1
+    assert counts["judge"] == 2                                # 開頭一次、run_cycle 之後一次
+    # 第二輪：已熔斷，不重複收尾
+    world.now += 10
+    rep = world.run()
+    assert rep.tripped is True
+    assert counts["trip"] == 1
+    assert len(world.cancels) == 2 and len(world.closes) == 1
+
+
+def test_f2_b_non_rearmable_lock_in_window_is_untouched(world, monkeypatch):
+    counts = _count_trips_and_judgements(monkeypatch)
+    world.list_agents(world.active, vu_ms=world.vu_ms(600))
+    arm = _write_arm(world.state_root, "leader_revoked")      # 不可自動恢復
+    before = arm.read_bytes()
+    world.start()
+    rep = world.run()
+    assert arm.read_bytes() == before                          # 逐位元組不變
+    assert counts["trip"] == 0 and world.closes == [] and world.cancels == []
+    assert rep.tripped is True and counts["judge"] == 2
+
+
+def test_f2_c_outside_window_two_judgements_no_alert_no_lock(world, monkeypatch):
+    counts = _count_trips_and_judgements(monkeypatch)
+    world.list_agents(world.active, vu_ms=world.vu_ms(901))   # 視窗外一格
+    world.start()
+    rep = world.run()
+    assert counts["judge"] == 2                                # 兩次判定都跑了
+    assert counts["trip"] == 0
+    assert [r for r in world.notifier.records
+            if r[0] == "critical" and r[1] == "killswitch"] == []
+    _assert_no_actions(world)
+    assert rep.tripped is False and world.live_cycles == 1
+
+
+def test_f2_d_trigger_at_start_flattens_exactly_once(world, monkeypatch):
+    counts = _count_trips_and_judgements(monkeypatch)
+    world.list_agents(world.active, vu_ms=world.vu_ms(600))
+    world.start()
+    rep = world.run()
+    assert rep.tripped is True
+    assert counts["judge"] == 2 and counts["trip"] == 1        # 第二次判定不再收尾
+    assert len(world.cancels) == 2 and len(world.closes) == 1
+    assert len([r for r in world.notifier.records
+                if r[0] == "critical" and r[3] == "agent_expiry_flatten"]) == 1
+
+
+def test_f2_e_flag_off_does_not_lock_after_rearm(tmp_path, monkeypatch):
+    w = _World(tmp_path, monkeypatch)
+    monkeypatch.setenv("COPY_AGENT_EXPIRY_FLATTEN", "false")
+    counts = _count_trips_and_judgements(monkeypatch)
+    w.list_agents(w.active, vu_ms=w.vu_ms(600))
+    arm = _write_cooled_down_drawdown_arm(w.state_root)
+    w.start()
+    w.run()
+    assert counts["judge"] == 2 and counts["trip"] == 0
+    assert not arm.exists()                                    # drawdown 鎖照常被解開，沒有 agent_expiry 鎖
+    assert w.closes == [] and w.cancels == []
+
+
+# ── F3：到期時刻必須取自「使用中那把」位址，不是清單裡別人的 ───────────────────
+
+@pytest.mark.parametrize("stranger_first", [True, False])
+def test_f3_engine_expiry_comes_from_our_in_use_agent(world, monkeypatch, stranger_first):
+    stranger = Account.create()
+    soon = world.vu_ms(600)                                    # 陌生代理 600 秒後到期
+    ours_vu = world.vu_ms(180 * DAY_S)
+    mine = AgentApproval(address=world.active.address.lower(), name="Filet",
+                         valid_until_ms=ours_vu)
+    other = AgentApproval(address=stranger.address.lower(), name="Bot", valid_until_ms=soon)
+    world.agents = [other, mine] if stranger_first else [mine, other]
+    views = []
+    real_tick = AgentWatch.tick
+
+    def _tick(self, **k):
+        v = real_tick(self, **k)
+        views.append(v)
+        return v
+
+    monkeypatch.setattr(AgentWatch, "tick", _tick)
+    counts = _count_trips_and_judgements(monkeypatch)
+    world.start()
+    rep = world.run()
+    assert views and views[-1].status == "authorized"
+    assert views[-1].valid_until_ms == ours_vu                 # 取自我方那把
+    assert views[-1].address == world.active.address.lower()
+    assert counts["trip"] == 0 and world.closes == [] and world.cancels == []
+    assert not world.arm_path.exists()
+    assert rep.tripped is False and world.live_cycles == 1

@@ -53,6 +53,21 @@ describe("StatusCard — 授權已到期標籤覆寫", () => {
     expect(badge.className).toContain("dash-status-badge");
   });
 
+  // Task 10-fix1 F4（D5 前端面）：鏈上讀不到（known=false、authorized=null）≠ 已到期。
+  const UNKNOWN: DashboardAgentAuthz = {
+    known: false, authorized: null, valid_until: null, days_left: null, renewable: false,
+  };
+  it.each([
+    ["following", c.stateFollowing],
+    ["halted", c.stateHalted],
+  ] as const)("known=false 且 state=%s → 徽章維持既有文字、data-state 不是 auth-expired", (state, label) => {
+    renderCard(state, UNKNOWN);
+    expect(screen.queryByText(c.stateAuthExpired)).toBeNull();
+    const badge = screen.getByText(label);
+    expect(badge).toHaveAttribute("data-state", state);
+    expect(badge.getAttribute("data-state")).not.toBe("auth-expired");
+  });
+
   it("paused 不覆寫（只覆寫 following／halted）", () => {
     renderCard("paused", EXPIRED);
     expect(screen.queryByText(c.stateAuthExpired)).toBeNull();

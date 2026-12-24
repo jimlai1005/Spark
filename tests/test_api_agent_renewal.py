@@ -661,3 +661,120 @@ def test_7b_c_halt_reason_helper_positive_and_gates():
     assert _dashboard_halt_reason(HeartbeatRead("ok", data=data), False) is None
     assert _dashboard_halt_reason(HeartbeatRead("ok", data=data), None) is None
     assert _dashboard_halt_reason(HeartbeatRead("stale"), True) is None
+
+
+# ------------------------------------------ 10-fix1 F1（R13）：金鑰服務讀不到 ≠ 已到期
+
+def _renewed_but_unpromoted(tmp_path):
+    """DB 位址 X 已不在鏈上；預備位址 Y 已在鏈上（客戶剛簽完、尚未轉正）。"""
+    e = _setup(tmp_path, activated=True, days_left=5)
+    y = e["client"].post("/api/me/agent/renewal/payload",
+                         json={"chain_id": 421614}).json()["agent_address"].lower()
+    _put_onchain(e, y)                    # 同名取代 X：鏈上只剩 Y
+    e["clock"].t += 301                   # 讓 payload 順手寫入的快取失效
+    e["y"] = y
+    return e
+
+
+def test_f1_a_keysvc_down_is_unknown_not_expired_and_not_cached(tmp_path):
+    e = _renewed_but_unpromoted(tmp_path)
+    e["keysvc"].address_fail = OSError("socket gone")
+    e["keysvc"].staged_fail = OSError("socket gone")
+    a = e["client"].get("/api/me/dashboard").json()["status"]["agent"]
+    assert a == {"known": False, "authorized": None, "valid_until": None,
+                 "days_left": None, "renewable": False}
+    assert e["keysvc"].promote_calls == []
+    # 金鑰服務恢復、時鐘只前進 120 秒（仍在 300 秒 TTL 內）：unknown 不得被快取
+    e["keysvc"].address_fail = None
+    e["keysvc"].staged_fail = None
+    e["clock"].t += 120
+    a = e["client"].get("/api/me/dashboard").json()["status"]["agent"]
+    assert a["known"] is True and a["authorized"] is True
+    assert a["days_left"] == 179
+    assert e["keysvc"].promote_calls == [e["account_id"]]
+    assert e["store"].get_agent_address(e["account_id"]) == e["y"]
+
+
+def test_f1_b_only_staged_read_fails_with_nonempty_chain_is_unknown(tmp_path):
+    """address 正常（等於 DB 位址、但已不在鏈上）、只有 staged_address 失敗：鏈上那把可能
+    就是預備金鑰，看不到 → unknown。"""
+    e = _renewed_but_unpromoted(tmp_path)
+    assert e["keysvc"].address(e["account_id"]) == e["agent"]
+    e["keysvc"].staged_fail = KeysvcError("keysvc 失敗: internal", code="internal")
+    a = e["client"].get("/api/me/dashboard").json()["status"]["agent"]
+    assert a["known"] is False and a["authorized"] is None
+    assert a["renewable"] is False
+
+
+def test_f1_b2_only_address_read_fails_with_nonempty_chain_is_unknown(tmp_path):
+    """正式檔位址讀不到、預備檔不存在（例如剛轉正完）：鏈上那把可能就是新的正式檔 → unknown。"""
+    e = _renewed_but_unpromoted(tmp_path)
+    e["keysvc"].staged.clear()
+    e["keysvc"].address_fail = OSError("socket gone")
+    a = e["client"].get("/api/me/dashboard").json()["status"]["agent"]
+    assert a["known"] is False and a["authorized"] is None
+
+
+def test_f1_c_keysvc_down_but_chain_empty_is_still_expired(tmp_path):
+    """鏈上清單為空＝確定沒有授權（E10），與金鑰服務是否讀得到無關。"""
+    e = _setup(tmp_path, activated=True)
+    e["hl"].agents[e["wallet_key"]] = []
+    e["keysvc"].address_fail = OSError("socket gone")
+    e["keysvc"].staged_fail = OSError("socket gone")
+    a = e["client"].get("/api/me/dashboard").json()["status"]["agent"]
+    assert a["known"] is True and a["authorized"] is False
+    assert a["renewable"] is True
+
+
+def test_f1_d_keysvc_ok_and_only_strangers_agent_on_chain_is_expired(tmp_path):
+    """金鑰服務都讀得到、鏈上只有別人的代理 → 確定未授權（不退化成 unknown）。"""
+    e = _setup(tmp_path, activated=True)
+    stranger = "0x" + "5a" * 20
+    e["hl"].agents[e["wallet_key"]] = [stranger]
+    e["hl"].agent_valid_until_ms[stranger] = NOW_MS + 90 * DAY_MS
+    a = e["client"].get("/api/me/dashboard").json()["status"]["agent"]
+    assert a["known"] is True and a["authorized"] is False
+    assert a["valid_until"] is None and a["renewable"] is True
+
+
+def test_f1_e_payload_in_unknown_situation_is_502_and_never_stages(tmp_path):
+    e = _renewed_but_unpromoted(tmp_path)
+    before = list(e["keysvc"].stage_calls)
+    e["keysvc"].address_fail = OSError("socket gone")
+    e["keysvc"].staged_fail = OSError("socket gone")
+    r = e["client"].post("/api/me/agent/renewal/payload", json={"chain_id": 421614})
+    assert r.status_code == 502
+    assert r.json()["detail"] == "金鑰服務暫時不可用"
+    assert e["keysvc"].stage_calls == before        # 沒有新的 stage 呼叫
+    assert e["keysvc"].promote_calls == []
+
+
+def test_f1_payload_unknown_result_is_not_cached(tmp_path):
+    """payload 路徑也不快取 unknown：之後 dashboard 立刻查得到確定值。"""
+    e = _renewed_but_unpromoted(tmp_path)
+    e["keysvc"].address_fail = OSError("socket gone")
+    e["keysvc"].staged_fail = OSError("socket gone")
+    assert e["client"].post("/api/me/agent/renewal/payload",
+                            json={"chain_id": 421614}).status_code == 502
+    e["keysvc"].address_fail = None
+    e["keysvc"].staged_fail = None
+    a = e["client"].get("/api/me/dashboard").json()["status"]["agent"]
+    assert a["known"] is True and a["authorized"] is True
+
+
+# ------------------------------------------ 10-fix1 F3（W2）：到期時刻取自我方那把
+
+@pytest.mark.parametrize("stranger_first", [True, False])
+def test_f3_api_days_left_comes_from_our_agent_not_a_strangers(tmp_path, stranger_first):
+    """客戶另有別的具名代理（排第一、600 秒後到期）：days_left 必須取自我方那把。"""
+    e = _setup(tmp_path, activated=True, days_left=100)
+    stranger = "0x" + "5a" * 20
+    e["hl"].agent_valid_until_ms[stranger] = NOW_MS + 600 * 1000
+    ours = e["agent"]
+    e["hl"].agents[e["wallet_key"]] = ([stranger, ours] if stranger_first
+                                       else [ours, stranger])
+    a = e["client"].get("/api/me/dashboard").json()["status"]["agent"]
+    assert a["authorized"] is True
+    assert a["days_left"] == 100
+    assert a["valid_until"] == _vu(NOW_MS + 100 * DAY_MS)
+    assert a["renewable"] is False

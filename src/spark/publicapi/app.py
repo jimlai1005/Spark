@@ -4608,10 +4608,16 @@ def create_app(cfg: ApiConfig, store: ApiStore, keysvc, hl, now_fn=time.time,
         if hit is not None:
             return _ok(hit)
 
+        # R13：金鑰服務任何一次讀取失敗都記在這裡。步驟 2、3 因此「不成立」時，不能
+        # 把它當成「確定沒有授權」（D5）——見步驟 4。
+        keysvc_read_failed = False
+
         def _keysvc_address() -> str | None:
+            nonlocal keysvc_read_failed
             try:
                 return keysvc.address(account_id).lower()
             except (KeysvcError, OSError) as e:  # 視同該步驟不成立，不拋（D5）
+                keysvc_read_failed = True
                 logger.error("keysvc address 失敗 account=%s: %s", account_id, e)
                 return None
 
@@ -4629,6 +4635,7 @@ def create_app(cfg: ApiConfig, store: ApiStore, keysvc, hl, now_fn=time.time,
         try:
             staged = keysvc.staged_address(account_id)
         except (KeysvcError, OSError) as e:
+            keysvc_read_failed = True
             logger.error("keysvc staged_address 失敗 account=%s: %s", account_id, e)
             staged = None
         if staged is not None:
@@ -4650,10 +4657,20 @@ def create_app(cfg: ApiConfig, store: ApiStore, keysvc, hl, now_fn=time.time,
                 logger.info("agent 預備金鑰已轉正 account=%s agent=%s", account_id, new_addr)
                 return _ok(hit)
 
-        # 4. 鏈上沒有我方任何一把：確實未授權（已到期或被取代／移除）
+        # 4. 鏈上沒有我方任何一把已辨識的金鑰。
+        # R13／D5：金鑰服務讀不到、且鏈上清單非空 → 清單裡可能就有我方剛續簽的那把
+        # （預備或正式檔位址我們沒讀到），無法判定 → unknown（畫面顯示「—」、不快取），
+        # 不得判成「已到期」。清單為空（E10：到期的代理不再出現）＝確定沒有授權，與
+        # 金鑰服務無關；金鑰服務都讀得到而清單只有別人的代理＝確定未授權。
+        if keysvc_read_failed and agents:
+            return dict(_AGENT_UNKNOWN)
         return _agent_result(authorized=False, approval=None, now_ms=now_ms)
 
     def _agent_cache_put(account_id: str, result: dict) -> None:
+        # 唯一把關點：只快取「確定」的結果（known True）；unknown 不快取，
+        # 否則一次暫時性讀取失敗會讓畫面卡住整個 TTL（300 秒）。
+        if result.get("known") is not True:
+            return
         with _agent_authz_lock:
             _agent_authz_cache[account_id] = (now_fn(), result)
 
@@ -4784,6 +4801,10 @@ def create_app(cfg: ApiConfig, store: ApiStore, keysvc, hl, now_fn=time.time,
         # 先把「已上鏈但還沒轉正」的預備金鑰轉正，再備新的預備金鑰
         result = _resolve_agent(account_id, agents)
         if result is not None:
+            if result.get("known") is not True:
+                # R13：金鑰服務讀不到、看不清現況——不備金鑰、不叫客戶簽東西（預備金鑰若
+                # 其實已上鏈，再簽同一把會被 HL 拒，E4）。
+                raise HTTPException(status_code=502, detail="金鑰服務暫時不可用")
             _agent_cache_put(account_id, result)
         current = store.get_agent_address(account_id)  # 自癒／轉正之後的位址
         try:

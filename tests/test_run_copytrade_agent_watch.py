@@ -188,6 +188,27 @@ def test_nothing_listed_still_runs_cycle_once_and_marks_heartbeat(world, monkeyp
     assert hb["agent"]["valid_until_ms"] is None
 
 
+def test_tripped_report_with_unauthorized_keeps_result_tripped(world, monkeypatch):
+    """Task 10-fix1 F5：本輪 `report.tripped` 且授權 unauthorized（例如 U5 平倉後授權過期）
+    → 心跳 `last_cycle.result` 維持 `tripped`，不被覆寫成 `agent_unauthorized`
+    （營運面板才分得出「已熔斷」與「只是授權沒了」）。"""
+    world.agents_raw = []                  # unauthorized
+    world.place_orders = False
+    calls = []
+
+    def _tripped_run_cycle(adapter, ex, settings, notifier, state, root):
+        calls.append(1)
+        return SimpleNamespace(tripped=True, skip_detail="kill switch 已熔斷")
+
+    monkeypatch.setattr(rc, "run_cycle", _tripped_run_cycle)
+    _run_cycles(monkeypatch, 1)
+    assert calls == [1]                    # ⭐ 真的走到 run_cycle 那一行
+    hb = world.heartbeat()
+    assert hb["agent"]["status"] == "unauthorized"   # 授權判定本身照實記錄
+    assert hb["last_cycle"]["result"] == "tripped"
+    assert "代理授權不在鏈上" not in (hb["last_cycle"]["detail"] or "")
+
+
 def test_unknown_read_failure_does_not_mark_unauthorized_and_runs_cycle(world, monkeypatch):
     world.agents_raw = RuntimeError("HL down")      # D5：讀不到 ≠ 未授權
     world.place_orders = False
