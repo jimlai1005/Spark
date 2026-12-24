@@ -591,6 +591,58 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
   （disconnected 時仍 disabled、按 reconnect 時誤呼叫 payload、reconnecting 時誤顯示 reconnectBtn、`renewable:false` 時誤顯示按鈕）。**不得跑 `npm run build`、不得啟動 dev server。**
 - [ ] **H5 commit**：`fix:` 一行敘述＋`Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>`；不 push。
 
+### Task 10-fix5 `@inline`：第四輪審核的修正（裁決 R21）
+
+**來源**：`docs/superpowers/research/2026-12-24-agent-expiry-review-round4.md`（0 Critical／1 Warning／3 Suggestion；主線程親跑 `probes4/run_probe4.sh`，W-1 重現）。
+
+**W-1 的機制**（已實跑確認）：`web/src/lib/wagmi.ts` 只設定 arbitrum、mainnet 兩條鏈。錢包停在別的鏈（HyperEVM 999、Base 8453…）時，wagmi 的
+`useConnectorClient()` 丟 `ConnectorChainMismatchError`；全站 `QueryClient` 是 `retry: false`＋`staleTime: Infinity`（`web/src/app/providers.tsx`），錯誤狀態永遠留著，
+客戶自己在錢包切回 Arbitrum 也不重抓（query key 沒變）。此時 `useAccount().status === "connected"`、`chainId` 有值、`useSignTypedData().ready === false`
+→ fix4 的邏輯落到「重新授權」disabled、沒有任何說明。
+
+**範圍**：只改 `web/src/components/dashboard/AgentAuthRow.tsx`、`web/src/components/dashboard/AgentAuthRow.test.tsx`、`web/src/lib/copy.ts`（ZH／EN 各加三個鍵）；
+其他測試檔若因新 hook 而壞，只准補 mock，不改斷言的意思。**不改** `useSignTypedData.ts`、`wagmi.ts`、`useWalletLogin.ts`、`providers.tsx`、`StepSign.tsx`、`globals.css`、任何後端檔
+（onboarding 的 `StepSign` 有同一個根因，屬既有行為，不在本 plan 範圍——只記入 §7）。
+
+**先讀**：`AgentAuthRow.tsx` 全檔、`AgentAuthRow.test.tsx` 開頭 mock 區與「錢包未連接時的重新連接」那個 describe、`web/src/lib/useSignTypedData.ts`、`web/src/lib/wagmi.ts`、
+`/private/tmp/claude-501/s/080011051729/scratchpad/probes4/AgentAuthRow.probe4.test.tsx`（用真 wagmi＋假錢包的寫法，可參考）。
+
+- [ ] **J1 行為：網路不對時給一顆「切換到 Arbitrum」**
+  - `AgentAuthRow` 內自己呼叫 wagmi `useConnectorClient()`（與 `useSignTypedData` 內那個是同一筆 query，不會多發請求），取 `isError` 與 `refetch`；另用 `useSwitchChain()` 取 `switchChainAsync`。
+  - `chainBlocked` ＝ `walletStatus === "connected"` 且不可簽（`!signable`）且 connector client 那筆 query `isError` 且 `!lockButton`。
+  - 按鈕四種狀態的優先序（由上而下，第一個成立的生效）：
+    1. `lockButton`（`busy`／`confirming`）：照舊（disabled；`busy` 顯示 `renewBusy`，否則 `renewBtn`）。
+    2. `needReconnect`（`disconnected`）：fix4 的「重新連接錢包」，不變。
+    3. `chainBlocked`：文字 `c.switchChainBtn`、**可按**（`!loginAddress` 或切換進行中時 disabled；class 不變）。按下只做一件事：
+       `await switchChainAsync({ chainId: arbitrum.id })`（`arbitrum` 從 `"wagmi/chains"` 取，與 `wagmi.ts` 相同）→ 成功後 `await refetch()`。
+       **不得**呼叫 `postAgentRenewalPayload`、不得簽名、不得自動接著續簽。成功後按鈕自然變回「重新授權」（客戶再按一次才簽）。
+       `switchChainAsync` 或 `refetch` 拋錯／refetch 後仍 `isError` → 以 `dash-agent-note`（`role="status"`）顯示 `c.switchChainFailed`；下一次按下時先清掉、變成可簽時也清掉。
+    4. 其餘：現狀（可簽 → 「重新授權」可按；`connected` 但 client 還在載入、`connecting`／`reconnecting` → 「重新授權」disabled、不顯示任何提示）。
+  - **客戶自己在錢包切鏈也要恢復**：`useEffect` 監看 `useAccount().chainId`——值改變且 connector client query 處於 `isError` 時呼叫一次 `refetch()`（不必重新整理頁面）。不得造成無限重抓（只在 `chainId` 變動時觸發）。
+  - 不加紅框、不加急迫用語；`chainBlocked` 且未失敗時**不顯示任何說明句**（只有按鈕文字不同）。
+- [ ] **J2 重新連接失敗的文案**（第四輪 S-1）：`login.error` 有值時，若等於 `COPY.login.noWallet` 照原字串顯示（「未偵測到瀏覽器錢包…」有用），**其餘一律顯示 `c.reconnectFailed`**
+  （不再出現「登入失敗」「取消了簽署」「連接錢包」這些與儀表板情境對不上的字）。不改 `useWalletLogin.ts`。
+- [ ] **J3 文案**（`copy.ts`，加在 `reconnectBtn` 旁，ZH／EN 對稱）：
+  - `switchChainBtn`：ZH「切換到 Arbitrum」／EN「Switch to Arbitrum」
+  - `switchChainFailed`：ZH「未能切換網路。請在錢包中手動切換到 Arbitrum，本頁會自動更新。」／EN「Couldn't switch networks. Please switch to Arbitrum in your wallet; this page will update automatically.」
+  - `reconnectFailed`：ZH「錢包尚未連接。準備好後再點一次「重新連接錢包」即可。」／EN「Wallet not connected yet. When you're ready, click “Reconnect wallet” again.」
+- [ ] **J4 測試**（`AgentAuthRow.test.tsx`；既有測試不得刪、不得改斷言的意思，mock 預設＝已連線、可簽、client query 非錯誤）
+  - (a) connected＋`ready=false`＋client `isError=true`＋renewable：按鈕名稱 `switchChainBtn`、enabled、沒有任何 note；按下 → `switchChainAsync` 以 `{ chainId: 42161 }` 呼叫 1 次、之後 `refetch` 1 次、`postAgentRenewalPayload` 0 次、`signRaw` 0 次。
+  - (b) (a) 之後把 mock 切成可簽並 rerender：按鈕變回 `renewBtn`、enabled；此時按下才走續簽（payload 1 次）。
+  - (c) `switchChainAsync` reject → 顯示 `switchChainFailed`（`role="status"`）、按鈕仍是 `switchChainBtn` 可按；再按一次時提示先消失。
+  - (d) 切換進行中（`switchChainAsync` 未 resolve）→ 按鈕 disabled。
+  - (e) connected＋`ready=false`＋`isError=false`（載入瞬間）→ `renewBtn` disabled、沒有 `switchChainBtn`、沒有 note（既有 (b2) 的情境，補上「沒有 switchChainBtn」）。
+  - (f) `chainId` 從 999 變成 42161 並 rerender、client 仍 `isError` → `refetch` 被呼叫 1 次；`chainId` 不變的 rerender 不呼叫。
+  - (g) `chainBlocked` 條件成立但 `phase` 為確認中（走完簽名進慢速輪詢後把 mock 切成 `ready=false`＋`isError=true`）→ 按鈕仍是 `renewBtn` disabled。
+  - (h) `chainBlocked` 但 `renewable: false` → 沒有任何按鈕。
+  - (i) J2：`login.error` 為 `COPY.login.noWallet` → 原字串；為 `COPY.login.rejected`／`COPY.login.loginFailed` → 顯示 `reconnectFailed`，畫面上找不到原字串。
+  - (j) 第四輪 S-2：`busy`（payload 還沒回來）期間把 mock 切成 disconnected 並 rerender → 按鈕仍 disabled、文字 `renewBusy`、`login.start` 0 次。
+  - (k) 第四輪 S-3：快速階段 409 `no_agent` → `qc.invalidateQueries` 有被呼叫（斷言次數 ≥1 且發生在 confirm 之後）。
+- [ ] **J5 驗收**：`export PATH="/Users/jim/.nvm/versions/node/v24.18.0/bin:$PATH" && cd web && npm test`（全綠，貼末尾兩行）、`npm run typecheck`（無錯）；
+  `git diff --stat a2e185d -- src tests scripts deploy` 為空（後端零改動）；自做至少 6 個變異並列出哪條測試抓到
+  （chainBlocked 時仍 disabled、按切換時誤呼叫 payload、切換成功後不 refetch、`isError=false` 時誤顯示 switchChainBtn、確認中誤顯示 switchChainBtn、`chainId` 變動時不 refetch）。**不得跑 `npm run build`、不得啟動 dev server。**
+- [ ] **J6 commit**：`fix:` 一行敘述＋`Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>`；不 push。
+
 ## 7. 殘留風險（上線後仍存在，已知並接受或待觀察）
 
 - 客戶簽完到引擎換金鑰之間最多一輪（約 60 秒）寫入會被拒；掛單不受影響（E8），下一輪對帳補上。
@@ -607,6 +659,7 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 - （R14 殘留）`run_cycle` 執行期間剛好跨過到期時刻：第二次視窗判定已不成立，該輪若開了新倉不會被平。
 - `agent_expiry` 鎖期間，既有熔斷路徑會發「只能人工處理」「re-arm＝人工刪除該檔」兩則訊息，對這個原因不適用；本次不改 `loop.py`／`killswitch.py` 的既有文字，只在 RUNBOOK 註明。要改文字需使用者同意動核心迴圈。
 
+- （第四輪 W-1 的同根因，既有行為、不在本 plan 範圍）onboarding 的 `StepSign` 在錢包停在 arbitrum／mainnet 以外的鏈時同樣簽不了（`useConnectorClient` 報 `ConnectorChainMismatchError`）；本 plan 只處理儀表板續簽列（R21）。
 - （R17 殘留；第三輪審核 S-B 更正觸發條件）前端慢速輪詢（約 2 分鐘）用完、顯示「鏈上尚未確認」時，元件自己那次重新整理儀表板就會把續簽前的狀態寫進快取（不需要另有一次一般的儀表板讀取）；新位址若在這之後才上鏈，畫面最多再舊 300 秒，之後下一次讀取會自行轉正。
 - （第二輪觀察）金鑰服務長期壞掉、鏈上清單非空、我方代理已到期：儀表板顯示「—」而非「已到期」，也沒有按鈕（金鑰服務壞著本來就無法續簽）；引擎有自己的讀取路徑，照樣發 `agent_unauthorized`。
 - （第二輪觀察）到期日顯示的是 UTC 日期、沒有標時區，UTC+8 的客戶在部分時段會看到差一天（剩餘天數不受影響）。
@@ -639,6 +692,7 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 | 10 第三輪 | **0 Critical／0 Warning／3 Suggestion**；第二輪 W-A、W-B、S-1～S-4 逐條確認已修（reviewer 親跑全套 4205 passed、前端 928 passed；做 29 個變異存活 3 個：2 個等價、1 個是既有測試缺口 S-C）；主線程親跑三支探針，S-A、S-B、S-C 皆重現 | | 報告：`docs/superpowers/research/2026-12-24-agent-expiry-review-round3.md` |
 | 10-fix3 | 完成（主線程自行小修，未再送審） | 見 git log（fix＋test＋docs） | S-A：`AgentAuthRow.tsx` 快速階段遇 409 `no_agent` 直接 `pending`、不進慢速輪詢（+6 行），既有測試改用慢速間隔 1ms 並斷言 confirm 只打 1 次——拿掉修正該測試失敗／S-B：RUNBOOK §5.8m 與 §7 的 R17 殘留改寫觸發條件（`pending` 那次重新整理本身就會寫入快取）／S-C：兩條 G4 測試加心跳斷言（`result=error`、鎖狀態）——「例外時不發心跳」變異現被抓到（2 failed）／`tests/test_agent_expiry_flatten.py` 41 passed、ruff 乾淨、`npm test` 86 檔 928 passed、typecheck 無錯 |
 | 10-fix4 | 完成（主線程驗收時補一條測試） | `b26c352`（fix）、`6feef34`（主線程補測） | `npm test` 86 檔 944 passed／typecheck 無錯／後端零改動（commit 只動四個 web 檔；`StatusCard.agentExpiry.test.tsx` 只補 mock）／產品 diff 已讀（`useWalletLogin` 的 `connectOnly` 路徑不簽 SIWE、不清 query 快取、mount 時無副作用）／主線程親做 8 個變異：6 個被抓到，1 個等價（按重連時多呼叫 `handleRenew`——未連線時 `chainId` 為空，函式開頭即返回），1 個存活（可簽判定不看 `ready`）補測 `6feef34` 後被抓到／**真實頁面實看**（本機正式 build、API 模擬、無錢包的 headless Chromium，中英文 × 1280／390 × 剩 2 天／已到期共 8 組）：按鈕顯示「重新連接錢包」且可按、按下後出現中性灰字「未偵測到瀏覽器錢包…」、沒有任何 POST、無橫向捲動；原 `shot.mjs` 全部案例重跑 `BAD: []`。**未驗**：真的有錢包擴充套件時的連線→變回「重新授權」→簽名整段（只有單元測試） |
+| 10 第四輪 | 0 Critical／**1 Warning**／3 Suggestion（範圍 `db010f5..a2e185d`；第三輪 S-A／S-B／S-C 確認已修；reviewer 用真 wagmi＋假錢包實跑 9 支探針、做 34 個變異存活 6 個＝4 等價＋2 測試缺口）；主線程親跑 `probes4/run_probe4.sh`，W-1 重現（錢包在 999／8453 鏈時按鈕永遠 disabled、切回 42161 也不恢復） → 修正中（Task 10-fix5）。另：主線程以假錢包在真實頁面實走續簽三情境（很快確認／慢速輪詢後確認／一直未確認），畫面與送出內容皆符合預期（`scratchpad/agent-row/shot4.mjs`） | | 報告：`docs/superpowers/research/2026-12-24-agent-expiry-review-round4.md` |
 
 ### 主線程裁決記錄
 
@@ -677,3 +731,4 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
   - 已到期：`{known:true, authorized:false, valid_until:null, days_left:null, renewable:true}`。
   - 只有 `authorized === false` 才顯示「已到期」。
 - **R20（主線程版面檢查發現，2026-12-24）**：登入有效但瀏覽器錢包未連接時，「重新授權」按鈕原本只是反灰、沒有說明。裁決：`status === "disconnected"` 時按鈕改為「重新連接錢包」（沿用 onboarding `ReconnectGate` 的 `useWalletLogin({ connectOnly: true })`＋`WalletPicker`），連上後變回「重新授權」，不自動接著簽；頁面載入還原連線期間維持 disabled、不閃字。不加說明句、不加警示樣式。理由：授權到期的客戶最可能就是隔很久才回來、錢包上鎖的人；按不下去又沒說明等於一鍵續簽不存在。屬 plan 未涵蓋的 UI 細節、可逆，主線程裁決後於回報中交代（Task 10-fix4）。既有的其他儀表板簽名動作（設定頁、全部平倉）在同一情境的行為不在本 plan 範圍。
+- **R21（第四輪 W-1，2026-12-24）**：錢包連在 wagmi 未設定的鏈時，續簽列的按鈕改為「切換到 Arbitrum」（`useSwitchChain`），切換成功後重抓 connector client、按鈕變回「重新授權」；客戶自己在錢包切鏈也會自動恢復（監看 `chainId` 變動時重抓）。不採「繞過 wagmi client、直接在任意鏈上簽」：那條路依賴「HL 接受任意 `signatureChainId`」且與 onboarding 既有簽名路徑不同，沒有主網實證；切到 Arbitrum 再簽走的是正式機一直在用的路徑。不改 `useSignTypedData.ts`／`wagmi.ts`（onboarding 共用，超出本 plan）。同時收掉第四輪 S-1（重連失敗文案）、S-2、S-3（補測試）。
