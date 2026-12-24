@@ -867,6 +867,19 @@ describe("AgentAuthRow — 網路不對時切換到 Arbitrum（裁決 R21，Task
     }
   });
 
+  it("(i2) 重新連接失敗後，錢包從別的路徑連上 → 提示消失（不再寫「錢包尚未連接」）", () => {
+    walletStatusMock = "disconnected"; chainIdMock = undefined; readyMock = false;
+    loginMock.error = COPY.login.rejected;
+    const { rerender } = renderRow(EXPIRED);
+    expect(screen.getByRole("status")).toHaveTextContent(c.reconnectFailed);
+    // 客戶在錢包那端自己解鎖／連線：wagmi 變 connected，但 login.error 要到下一次 start() 才清。
+    walletStatusMock = "connected"; chainIdMock = 42161; readyMock = true;
+    rerender(tree(EXPIRED));
+    expect(screen.getByRole("button", { name: c.renewBtn })).toBeEnabled();
+    expect(screen.queryByText(c.reconnectFailed)).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
   it("(j) busy（payload 未回來）期間錢包變 disconnected → 按鈕仍 disabled、文字 renewBusy、login.start 0 次", async () => {
     let release: (v: unknown) => void = () => {};
     postAgentRenewalPayload.mockImplementation(() => new Promise((r) => { release = r; }));

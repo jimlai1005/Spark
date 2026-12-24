@@ -275,7 +275,8 @@ export function AgentAuthRow({
           </button>
         )}
       </div>
-      {login.error && (
+      {/* 只在仍需重新連接時顯示：錢包已從別的路徑連上後，這句就不再成立（第五輪 S-1）。 */}
+      {login.error && needReconnect && (
         <p className="dash-agent-note" role="status">
           {login.error === COPY.login.noWallet ? login.error : c.reconnectFailed}
         </p>
