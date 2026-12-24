@@ -486,8 +486,8 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 | 7 | 完成（含主線程補測試） | `dfa11cd`＋補測試 | `npm test` 86 檔 902 passed（基線 863）／`npm run typecheck` 無錯／元件與 diff 已讀／新增 CSS 無紅框無底色（`--neg` 只用在文字）／主線程親做八個變異：七個被抓到（拿掉 renewable 閘門、`known=false` 當成功、409 不重試、說明常開、標籤覆寫不看狀態、已到期不標 danger、expectedSigner 寫錯），一個存活（任何錯誤都重試）→ 補兩條測試後被抓到。**未做畫面實看**（截圖檢查排在 Task 9 之後） |
 | 7B | 完成 | `71f044f` | 全套 4165 passed, 43 deselected（主線程親跑）／ruff 乾淨／`npm test` 86 檔 914 passed／typecheck 無錯／diff 已讀／`src/spark/copytrade`、`src/spark/filet`、`scripts` 相對 `5fb544e` 零改動／主線程親做八個變異：七個被抓到（忽略 tripped、agent_expiry 仍給 resume_at、拿掉 note 分支、expiryHalt 不看 state、說明行對任何 halted 都出現、設定頁用 role=alert、設定頁改用 resumable 判斷），一個存活（`_dashboard_halt_reason` 拿掉 `hb.fresh`）——等價變異：呼叫端在心跳過期時 `tripped` 已是 None，接受。**畫面量測（production build＋Playwright，API 全 mock）**：390px 中英文浮層 left 39／right 319（視窗 390）、1280px left 145／right 425；開合前後卡片高度差 0；無橫向捲動；觸控點一下開、再點收、點外部收；`halt_reason=agent_expiry` 的兩個情境（到期前視窗內、已到期）都沒有「已完成平倉並撤銷」卡、有一行中性說明；沒有 `halt_reason` 的 halted 仍顯示該卡（既有行為不變）。設定頁只有單元測試、未截圖 |
 | 8 | 完成 | `2755ee9` | 主線程親跑測試網：`uv run pytest tests/integration/test_agent_rotation_testnet.py -m integration -q` → 1 passed（76 秒）／測試檔已讀（8 步驟齊、只用測試網、`finally` 有 sweep）／主線程親做一個變異（`rebind_agent_signer` 改成不換＋拿掉 wallet 斷言）→ 在步驟 6 失敗「換簽章者後撤單未被交易所接受」，證明步驟 6 是真的寫入證據、E5 在測試網成立。builder 取捨（主線程認可）：步驟 2 用 SDK `Exchange.order` 直接掛單、不帶 builder（測試網未核准 builder 費率；只在測試檔內）；步驟 3 用 httpx 直送以讀到被拒字串。`AgentWatch` 建構子實際參數名是 `in_use_address`（plan 寫 `in_use`） |
-| 9 | 未開始 | | |
-| 10 | 未開始 | | |
+| 9 | 完成（含主線程兩處小修） | `991bb02`＋小修 | RUNBOOK §5.8m 全文已讀（277 行）／`architecture.md` §6a 與 `CLAUDE.md` 紅線 5 新增行已讀（CLAUDE.md 1 增 0 刪）／主線程抽核：引用的章節（§3.2、§4.2、§5.5.4、§5.8l、§9.2）與腳本（`deploy/reload_follower.sh`、`deploy/ops/web_build_swap.sh`）存在；`key_files_signature`＝(inode, mtime_ns)（touch 會觸發重查）、`should_check` 的查核時機、`_resolve_agent` 的 DB 自癒三步與文件敘述一致。主線程小修：`config.py` 的 `agent_expiry_flatten` 註解對齊 R7（builder 發現）；RUNBOOK 第 6 節(丁)「下一輪」改寫準。**RUNBOOK 的指令未在正式機實跑**（文件已註明哪些是讀程式推論） |
+| 10 | 進行中 | | |
 
 ### 主線程裁決記錄
 
@@ -503,6 +503,7 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 - **R9（T6 回報，主線程認可）**：預備位址已在鏈上但 `keysvc.promote` 失敗且確實沒轉正 → 回 `authorized: true`（到期資訊取自預備位址的鏈上登記）、DB 不動、下一次請求再試轉正——以鏈上為準（D4），引擎本來就能用預備檔（D8）；判成「已到期」會誤導客戶。`promote` 回錯誤後立刻重讀 `keysvc.address`，已等於預備位址就更新 DB。confirm 在 DB 無 agent 時回 409 `no_agent`。`status.agent` 鍵永遠存在（inactive 時為 null）。
 - **R10（T7 回報，主線程認可）**：(a) `api.test.ts` 的手寫函式數 32→34（新增兩個續簽函式）。(b)「授權已到期」徽章用中性灰（`--text-dim`／`--inset`），不用琥珀或紅——到期的嚴重度由到期日那一列的文字顏色表達（2026-09-29 不放嚇人警示裁決）。(c) `StatusCard` 只在 `status.agent != null` 時掛 `AgentAuthRow`（舊後端、未啟用的帳號整列不出現）。(d) `loginAddress` 為空時按鈕 disabled。(e) confirm 的「5 次」＝含第一次共 5 次、間隔 2 秒；只有 409 `not_yet_onchain` 重試，其餘錯誤（502、409 `no_agent`）不重試、直接顯示中性的「確認中」（主線程補測試釘住）。(f) `retryDelayMs` 為測試用 prop。(g) 說明提示：滑鼠 hover、鍵盤 focus、點擊（觸控）三種開啟，Esc／移出／失焦／再點／點外部收起；說明元素 `position:absolute`＋`hidden`，不撐開版面。
 - **R11（主線程畫面實看，2026-12-24；plan 原本的缺口）**：D11 只處理了徽章標籤，沒有盤點「kill switch 上鎖後畫面上還有哪些東西會跟著出現」。實看發現 U5 平倉後儀表板會顯示「已完成平倉並撤銷…不會自動恢復…去 HL 移除 API wallet」、設定頁會顯示「被風控停止＋leader 已被下架」，都與事實相反；另外說明浮層在手機寬度超出螢幕。裁決：追加 Task 7B。熔斷原因取自心跳既有的 `risk.halt.reason`（不改心跳）；儀表板 `status` 多一個只有 `"agent_expiry"`／`None` 兩值的 `halt_reason`；此原因下不顯示指引卡、改顯示一行中性說明；設定頁改為中性提示＋導回儀表板。新增的一行說明只在「因授權到期而停跟」的狀態下出現，平常不佔版面（U6 的 hover 說明不變）。其他 reason 的既有呈現一律不動（含「回撤熔斷也顯示平倉並撤銷指引卡」這個既有現象——不在本 plan 範圍，回報使用者）。
+- **R12（T9 回報，主線程認可並提請使用者注意）**：部署時機與 `0x6b3e7…c232c`（2026-12-27 14:45:09 UTC 到期，U4 裁決到期後手動重簽）有交互作用——若在它到期前把該顆引擎升級到新版，引擎會在 14:30 UTC 依 U5 自動平倉停跟，錢包主人重簽後才自動恢復；另一方面新版上線後他也可以在到期前用儀表板「重新授權」（換新金鑰）直接續簽、不中斷。兩條路都符合已核可的設計，選哪一條是部署時的使用者決定，不由主線程決定。RUNBOOK §5.8m 第 5 節已寫明。retired 金鑰「至少 7 天觀察期」是建議值，非硬規則。
 
 ### Task 7 用的 API 介面（T6 實作結果，主線程已讀過程式核對）
 
