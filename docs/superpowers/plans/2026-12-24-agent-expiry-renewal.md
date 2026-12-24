@@ -509,6 +509,49 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 
 **驗收（主線程親跑）：** `uv run pytest -q` 全綠；`uv run ruff check src tests scripts`；`cd web && npm test && npm run typecheck`；`git diff 70c9981 --stat -- src/spark/copytrade deploy/reload_follower.sh` 為空；主線程重跑審核者的兩支重現腳本（`probe_keysvc_down.py` 第一次查應為 `known False`、第二次為 `authorized True`；`test_probe_rearm_in_window.py` 第一輪結束即為 `agent_expiry` 鎖）；F2–F6 的變異由主線程重做。
 
+### Task 10-fix2 `@inline`：第二輪審核的修正（裁決 R17–R19）
+
+第二輪審核報告全文：`docs/superpowers/research/2026-12-24-agent-expiry-review-round2.md`（0 Critical／2 Warning／4 Suggestion；第一輪各條皆確認已修）。主線程已親跑審核者的兩支重現腳本（`probe_confirm_unknown_stale_cache.py`、`probe_first_read_fail.py`），W-A 與 S-2 都重現。以下 G1–G8 每一項都要做。
+
+**不變的事：** `src/spark/copytrade/loop.py`、`orders.py`、`positions.py`、`killswitch.py`、`deploy/reload_follower.sh` 零改動；D10 的其餘查核時機不變；其他熔斷原因的既有行為不變。
+
+**G1（W-A 後端，R17）`src/spark/publicapi/app.py`：續簽進行中／看不清時，不得留著續簽前的快取。**
+現況：payload 端點把「續簽前狀態」寫進 300 秒快取；之後 confirm 若碰到讀取失敗（unknown／502）或 409，舊快取留著，客戶剛簽完卻看到「已到期」或「剩 4 天」最多 300 秒。修法三條，都經同一個小函式（例如 `_agent_cache_drop(account_id)`）刪除該帳號的快取項目：
+1. `_agent_authz`：結果不是 `known True`（`hl.agents` 拋例外，或 `_resolve_agent` 回 unknown）→ **刪掉**該帳號既有的快取項目（不只是「不寫」）。
+2. `POST /api/me/agent/renewal/payload`：解析完成後**一律刪掉**快取、不再寫入（客戶正要改變鏈上狀態，這一刻的狀態不值得記 300 秒）。
+3. `POST /api/me/agent/renewal/confirm`：回 409 `not_yet_onchain` 或 502 之前先刪掉快取（`_agent_authz(fresh=True)` 可能剛把「尚未上鏈」的舊狀態寫進去）。
+`_agent_cache_put` 維持「只收 `known True`」的把關。
+- 測試（`tests/test_api_agent_renewal.py`，**不得**用把時鐘推過 300 秒的方式繞開）：(a) 已到期 → payload → 新位址上鏈 → confirm 時金鑰服務失敗（502）→ 金鑰服務恢復、時鐘 +5 秒 → dashboard `authorized True`、`days_left 179`；(b) 同 (a) 但續簽前是「剩 5 天」；(c) payload 之後、confirm 之前新位址還沒上鏈 → confirm 409 → 新位址上鏈、+5 秒 → dashboard（非 fresh）`authorized True`（由 dashboard 路徑轉正）；(d) payload 不寫快取：payload 之後直接改鏈上清單、+5 秒 dashboard 反映新清單；(e) 既有的「300 秒內第二次 dashboard 不再呼叫 `hl.agents`」在**沒有續簽動作**時仍成立。
+- 殘留（接受，寫進 §7）：confirm 一直 409、前端慢速輪詢也放棄之後，若期間有一次一般的 dashboard 讀取把舊狀態寫進快取，畫面最多再舊 300 秒，之後下一次讀取自行轉正。
+
+**G2（W-A 前端，R17）`web/src/components/dashboard/AgentAuthRow.tsx`：「稍後會自動更新」要成真。**
+- 現況：confirm 快速重試（5 次、間隔 2 秒）用完或遇到其他錯誤就顯示「已送出，鏈上確認中，稍後會自動更新」並只 invalidate 一次；儀表板不輪詢，所以不會自動更新。
+- 修法：進入「確認中」後開始**慢速輪詢 confirm**：每 10 秒一次、最多 12 次（約 2 分鐘）。任何錯誤（409 `not_yet_onchain`、502、網路錯誤）或 200 但不是 `known && authorized` → 繼續等下一次；成功（`known === true && authorized === true`）→ 顯示 `renewDone` 並 invalidate `["me-dashboard"]`；409 `no_agent` → 立即停止。12 次用完仍未成功 → 新 phase `pending`，顯示新文案 `renewPending`，再 invalidate 一次。
+- 元件卸載時必須停止輪詢（卸載後不得再呼叫 confirm、不得 setState）。
+- 「確認中」（含慢速輪詢期間）**重新授權按鈕 disabled**（再按一次會備出新金鑰，撞 E7）；`pending`／`done`／`error` 時恢復可按。
+- 測試用 props：既有 `retryDelayMs` 之外加 `slowRetryDelayMs`（預設 10000）；次數用具名常數。把註解「儀表板輪詢會自行更新」改成事實。
+- `web/src/lib/copy.ts` `dashboard.status` 新增 `renewPending`——ZH：`鏈上尚未確認。請稍後重新整理頁面查看。` EN：`Not confirmed on-chain yet. Please refresh this page in a little while.`（不得有急迫用語；`renewConfirming` 原文不變）。
+- 測試（`AgentAuthRow.test.tsx`）：(f) 快速階段 5 次 409 後，慢速第 2 次成功 → `renewDone`、confirm 共 7 次、最後有 invalidate；(g) 快速階段 502 → 進慢速、第 1 次成功 → `renewDone`；(h) 慢速 12 次全 409 → `renewPending`、不顯示 `renewDone`、confirm 共 17 次、按鈕可按；(i) 慢速期間按鈕 disabled；(j) 慢速期間卸載 → 之後 confirm 呼叫數不再增加；(k) 慢速遇 409 `no_agent` → 立即停止、`renewPending`；(l) 200 但 `known=false` → 繼續輪詢（不顯示成功）；(m) 新文案不含急迫用語。既有測試中與「5 次後即停」相關的斷言照新行為調整，並在回報列出改了哪幾條、為什麼。
+
+**G3（W-B，R18）`deploy/RUNBOOK.md` §5.8m 第 5 節「跳過它」選項補上交互風險。**
+寫明：前端上線後，被跳過那位客戶的儀表板**會出現「重新授權」按鈕**（剩 ≤30 天）。他一按並簽完，新金鑰同名取代舊金鑰（E5），而被跳過的那顆引擎還在跑舊程式、記憶體裡拿著舊金鑰、沒有授權監看 → 所有單被拒、心跳照報 ok、沒有告警（＝2026-12-21 事故的形態，而且發生在原本到期日**之前**）。處置二擇一並列：(a) 先告知該錢包主人「到期後到 HL 官網重簽，不要用儀表板的重新授權」；(b) 一旦發現他在儀表板續簽了（`extraAgents` 的位址變了／`agent.next.key` 出現或 `agent.key` 位址改變，§4(a)(e)），立刻重啟該 follower（新程式啟動會讀到轉正後的 `agent.key`）。再補一句後續：若他之後又到 HL 官網重簽**舊**位址，會把新金鑰擠掉、金鑰檔與鏈上再次不一致（處置見第 6 節）。最後明寫結論句：「跳過」不是零風險的保守選項，兩個選項的風險並列交使用者決定。
+
+**G4（S-1）`scripts/run_copytrade.py`：第二次到期判定要在 `run_cycle` 拋例外時也執行。** 用 `try/finally` 包住 `run_cycle` 那一段（`handle_agent_expiry` 本身絕不 raise），不改變例外往外傳的行為、不影響外層 `finally` 的心跳。測試：`run_cycle` 替身先刪掉別種鎖（模擬 auto_rearm）再拋例外 → 該輪結束時鎖為 `agent_expiry`；例外照樣傳到原本的處理路徑（沿用既有測試對例外路徑的斷言方式）。
+
+**G5（S-2，R19）`src/spark/copytrade/agent_watch.py`：從未成功讀到鏈上之前，讀取失敗不得讓下一次查核等 600 秒。**
+- 現況：`_tick` 在查詢前就寫 `self._last_check_s = now_s`，讀取失敗也算一次；引擎重啟後第一次讀取失敗就要等 600 秒，若重啟落在到期前約 10 分鐘內會完全錯過 U5。
+- 修法：`_known is None`（本進程從未成功判定過）且本次讀取失敗 → 把 `_last_check_s` 還原成呼叫前的值（`None`），使下一輪必查。成功過一次之後，失敗照舊走 600 秒（D10 不變）。`unknown_streak` 與「連續 6 次」warn 行為不變。
+- 測試：(n) `tests/test_agent_watch.py`——啟動後連續 3 次讀取失敗 → 3 次 tick 各查一次（共 3 次查詢）；第 4 次成功後再失敗 → 回到 600 秒節奏；(o) `tests/test_agent_expiry_flatten.py`——在 `vu − 9 分鐘` 啟動、第一次讀取失敗、第二輪（+60 秒）成功 → 第二輪即平倉上 `agent_expiry` 鎖。
+- 變異證據：還原成現況 → (n)(o) 失敗。
+
+**G6（S-3）`src/spark/keystore/envfile.py` `_write_new_key`：寫入失敗時刪掉剛建立的空檔再把例外往外拋**（只刪本次 `O_EXCL` 建出來的那個檔；`os.open` 本身失敗時不刪任何東西）。測試：`os.write` 替身拋 `OSError` → 例外傳出、檔案不存在、之後再 `stage_agent_key` 成功。既有的 `import_agent_key` 若不是走這個 helper 就不動。
+
+**G7（S-4）補測試：** `promote` 失敗、隨後 `keysvc.address` 也失敗 → DB 的 `agent_address` 不變、回 `authorized True`。變異證據：`if new_addr != staged` 改成 `if new_addr is not None and new_addr != staged` → 新測試失敗。
+
+**G8 文件（`deploy/RUNBOOK.md` §5.8m）：** (1) 第 3 節關於 API 快取的兩句依 G1 改寫成事實（何時快取、何時刪除；前端確認中會輪詢約 2 分鐘）；(2) 第 3 節查核時機補「引擎啟動後、第一次成功讀到鏈上之前，每輪都查」；(3) 第 8 節觸發條件補一句「每輪開頭與結束前各判一次（R14）；結束前那次在 `run_cycle` 拋例外時也會執行」。
+
+**驗收（主線程親跑）：** `uv run pytest -q` 全綠；ruff；`cd web && npm test && npm run typecheck`；`git diff 0f406d6 --stat -- src/spark/copytrade/loop.py src/spark/copytrade/orders.py src/spark/copytrade/positions.py src/spark/copytrade/killswitch.py deploy/reload_follower.sh` 為空；兩支重現腳本翻轉（`probe_confirm_unknown_stale_cache.py` 的 `dashboard#1 +5s` 兩個情境都是 `authorized True`／`days_left 179`；`probe_first_read_fail.py` 的 `vu-9min` 情境出現 in-window view）；變異由主線程重做。
+
 ## 7. 殘留風險（上線後仍存在，已知並接受或待觀察）
 
 - 客戶簽完到引擎換金鑰之間最多一輪（約 60 秒）寫入會被拒；掛單不受影響（E8），下一輪對帳補上。
@@ -524,6 +567,12 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 - （O4）`agent_expiry` 鎖期間客戶送「平倉並撤銷」：被既有的已熔斷短路略過（部位本來就已平），續簽解鎖後該請求多半已逾時被丟棄並發 critical。回撤鎖下也是同樣的既有行為。
 - （R14 殘留）`run_cycle` 執行期間剛好跨過到期時刻：第二次視窗判定已不成立，該輪若開了新倉不會被平。
 - `agent_expiry` 鎖期間，既有熔斷路徑會發「只能人工處理」「re-arm＝人工刪除該檔」兩則訊息，對這個原因不適用；本次不改 `loop.py`／`killswitch.py` 的既有文字，只在 RUNBOOK 註明。要改文字需使用者同意動核心迴圈。
+
+- （R17 殘留）續簽確認一直失敗、前端慢速輪詢（約 2 分鐘）也放棄之後，若期間有一次一般的儀表板讀取把舊狀態寫進快取，畫面最多再舊 300 秒；之後下一次讀取會自行轉正。
+- （第二輪觀察）金鑰服務長期壞掉、鏈上清單非空、我方代理已到期：儀表板顯示「—」而非「已到期」，也沒有按鈕（金鑰服務壞著本來就無法續簽）；引擎有自己的讀取路徑，照樣發 `agent_unauthorized`。
+- （第二輪觀察）到期日顯示的是 UTC 日期、沒有標時區，UTC+8 的客戶在部分時段會看到差一天（剩餘天數不受影響）。
+- （第二輪觀察）`/api/ops/health` 的列沒有投影 `agent_checked_at_s`；HL 連續多天讀不到時面板仍顯示上次狀態，只在連續 6 次失敗時發一則 warn。新鮮度要看心跳檔（RUNBOOK §5.8m 4(b)）。
+- （第二輪觀察）follower 已升級、前端還沒上線的部署窗口內若有帳號觸發 `agent_expiry`，舊前端會顯示「已完成平倉並撤銷」指引卡。部署前「先確認沒有 ≤15 分鐘到期的帳號」可避開。
 
 ## 8. 回報格式（每個 task）
 
@@ -546,6 +595,7 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 | 9 | 完成（含主線程兩處小修） | `991bb02`＋小修 | RUNBOOK §5.8m 全文已讀（277 行）／`architecture.md` §6a 與 `CLAUDE.md` 紅線 5 新增行已讀（CLAUDE.md 1 增 0 刪）／主線程抽核：引用的章節（§3.2、§4.2、§5.5.4、§5.8l、§9.2）與腳本（`deploy/reload_follower.sh`、`deploy/ops/web_build_swap.sh`）存在；`key_files_signature`＝(inode, mtime_ns)（touch 會觸發重查）、`should_check` 的查核時機、`_resolve_agent` 的 DB 自癒三步與文件敘述一致。主線程小修：`config.py` 的 `agent_expiry_flatten` 註解對齊 R7（builder 發現）；RUNBOOK 第 6 節(丁)「下一輪」改寫準。**RUNBOOK 的指令未在正式機實跑**（文件已註明哪些是讀程式推論） |
 | 10 | 第一輪：1 Critical／5 Warning／4 Suggestion（reviewer 親跑全套 4165 passed、前端 914 passed、自做 19 個變異存活 4 個）；主線程親跑兩支重現腳本，C1、W1 皆重現 → 修正中（Task 10-fix1） | | 報告：`docs/superpowers/research/2026-12-24-agent-expiry-review-round1.md` |
 | 10-fix1 | 完成（含主線程裁決 R16 改一條既有測試） | 見 git log（fix＋docs 兩個 commit） | 全套 4182 passed, 43 deselected／ruff 乾淨／`npm test` 86 檔 919 passed／typecheck 無錯／`src/spark/copytrade`、`reload_follower.sh`、前端非測試檔相對 `7583d5e` 零改動／**兩支重現腳本翻轉**：`probe_keysvc_down.py` 第一次 `known False`、金鑰服務恢復 +120 秒 `authorized True`＋`promote` 一筆；`test_probe_rearm_in_window.py` 第一輪結束即為 `agent_expiry` 鎖（平倉 1、撤單 2）／產品程式 diff 與 RUNBOOK diff 已讀／主線程親做七個變異全被抓到（清單為空也回 unknown、不計 staged 讀取失敗、不計 address 讀取失敗、金鑰服務正常也回 unknown、第二次判定寫死關閉、第二次判定移到 run_cycle 之前、第二次判定無視開關） |
+| 10 第二輪 | 0 Critical／2 Warning／4 Suggestion；第一輪各條確認已修（reviewer 親跑全套 4182 passed、前端 919 passed；第一輪存活的四個變異現皆被抓到；另做 17 個變異存活 3 個，其中 2 個實務上走不到）；主線程親跑兩支重現腳本，W-A、S-2 皆重現 → 修正中（Task 10-fix2） | | 報告：`docs/superpowers/research/2026-12-24-agent-expiry-review-round2.md` |
 
 ### 主線程裁決記錄
 
@@ -566,6 +616,9 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 - **R14（第一輪審核 W1，主線程裁決）**：不改 `run_cycle`（§4）。在 `cycle()` 的 `run_cycle` 之後再判一次到期視窗：同一輪內若有別種鎖被解開並開了倉，當輪就收掉並上 `agent_expiry` 鎖。代價是極少數情況下多一次來回的手續費；換到的是「最後 15 分鐘開的倉不會留到授權失效之後」。沒有選「視窗內暫緩解鎖」：`auto_rearm` 在 `run_cycle` 內部，擋不到。
 - **R15（第一輪審核 W4，主線程裁決）**：RUNBOOK 提供排除單顆的重啟指令，並寫明「不重啟」不是保證（之後任何重啟都會跑新版），要保證得在該顆 env 加 `COPY_AGENT_EXPIRY_FLATTEN=false`。`0x6b3e7…c232c` 是否在到期前升級仍由使用者在部署時決定（R12）。不改 `reload_follower.sh`。
 - **R16（T10-fix1 回報，主線程裁決並自行修改測試）**：R14 的第二次判定使「收尾在寫下鎖之前就失敗」的情況同一輪會再試一次（既有測試 `test_wind_down_exception_is_loud_and_retried` 原本斷言每輪一次）。裁決：**接受同輪重試**，測試改為每輪兩次。理由：收尾＝撤單＋reduce-only 平倉，重試安全（工程原則 2）；收尾失敗時當輪 `run_cycle` 是在未上鎖下跑的，可能已在視窗內開倉，再試一次正是 R14 要的；每次失敗都發 critical（正式環境 `dedup_key` 去重）。不為此加旗標。
+- **R17（第二輪審核 W-A，主線程裁決）**：API 快取規則改成「只記確定且不在續簽動作中的狀態」——unknown 刪快取、payload 一律刪快取不寫、confirm 回 409／502 前刪快取。前端「確認中」改為慢速輪詢 confirm（每 10 秒、最多 12 次），期間按鈕 disabled；用完顯示新的中性文案 `renewPending`。不做「偵測預備檔存在就全面不快取」：那會讓「按了續簽卻沒簽」的帳號每次開儀表板都打 HL，而殘留只是畫面最多舊 300 秒、會自行恢復。
+- **R18（第二輪審核 W-B，主線程裁決）**：RUNBOOK 寫明「跳過某顆 follower」的額外風險（前端上線後客戶可自行續簽，舊引擎會靜默失去授權）。這讓「跳過」不再是保守選項；主線程給使用者的部署建議是**全部一起升級**，但是否升級 `0x6b3e7…c232c` 仍由使用者決定（R12）。
+- **R19（第二輪審核 S-2，主線程裁決，升為必修）**：引擎從未成功讀到鏈上之前，讀取失敗不推進查核時鐘（每輪重試）。理由：崩潰後自動重啟若落在到期前 10 分鐘內，一次暫時性讀取失敗就會讓 U5 完全失效——這不屬於 §7 已接受的「引擎沒在跑」。S-1（例外路徑也要做第二次判定）、S-3（寫檔失敗留下空檔）、S-4（補測試）一併修。
 
 ### Task 7 用的 API 介面（T6 實作結果，主線程已讀過程式核對）
 
