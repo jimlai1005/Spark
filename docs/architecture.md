@@ -1,6 +1,6 @@
 # Filet 系統結構說明
 
-寫給第一次接觸這個 repo 的人：把「誰是誰、跑在哪、誰能碰什麼」講清楚。程式碼細節看各檔檔頭；這份只講形狀。最後更新 2026-09-19。
+寫給第一次接觸這個 repo 的人：把「誰是誰、跑在哪、誰能碰什麼」講清楚。程式碼細節看各檔檔頭；這份只講形狀。最後更新 2026-12-24。
 
 ---
 
@@ -59,8 +59,8 @@
 | `/var/lib/filet-exchange/*.json`（交換目錄） | filet-api | 引擎、watcher | 用戶簽章的記錄檔：`leader_changes.json`（換 leader）、`capital_settings.json`（資金）、`risk_settings.json`／`risk_unlock.json`（風控）、`user_leaders.json`。API 只能寫，引擎只能讀 |
 | `/etc/filet/follower.env.template` | 部署者 | watcher | 每顆引擎 env 的底稿（共用參數） |
 | `/etc/filet/followers/<id>.env` | watcher | 該顆引擎 | 從 template 複製並填入該用戶專屬值（網路、帳號、地址、風控參數） |
-| `/etc/filet/keys/` | keysvc | 引擎 | agent 私鑰 |
-| `/opt/filet/state/<id>/` | 該顆引擎 | 引擎、API 唯讀 | 引擎自己的狀態：kill switch ARM 檔、已套用設定的護欄、心跳 |
+| `/etc/filet/keys/<id>/` | keysvc | 引擎 | agent 私鑰：`agent.key`（正式）、`agent.next.key`（續簽中的預備金鑰）、`agent.key.retired-<epoch>`（轉正後留下的舊金鑰，不自動刪） |
+| `/opt/filet/state/<id>/` | 該顆引擎 | 引擎、API 唯讀 | 引擎自己的狀態：kill switch ARM 檔（`var/copytrade/killswitch.tripped`）、已套用設定的護欄、心跳、代理授權告警去重狀態（`var/copytrade/agent_alerts.json`） |
 
 ---
 
@@ -97,6 +97,26 @@
 - 送 `setReferrer` 的是**引擎**，因為只有引擎持有 agent 私鑰；每輪在下單前做一次冪等檢查，鏈上還沒設才送。
 - 推薦碼單一來源 `/etc/filet/referral.env`（`FILET_REFERRAL_CODE`），filet-api 與 watcher 兩個 unit 都以 `EnvironmentFile` 載入；watcher 啟用新用戶時把它寫成該引擎的 `COPY_REFERRAL_CODE`。引擎要求「用戶簽的碼」等於「自己 env 的碼」才動作。
 - 既有已啟用的引擎 env 沒有這個變數，行為不變。
+
+---
+
+## 6a. 代理授權的到期與續簽（2026-12-24 設計，plan `docs/superpowers/plans/2026-12-24-agent-expiry-renewal.md`）
+
+Hyperliquid 的代理授權**會到期**（不指定時 90 天；我們簽的一律 180 天減 1 小時）。授權到期後引擎仍在跑，但每張單都被交易所拒絕——所以系統要自己看得到到期、換得了金鑰、並在到期前把部位收乾淨。**鏈上 `extraAgents` 是授權的唯一真相**，引擎與 API 都經同一個純函式模組 `spark/agent_authz.py` 解讀，兩邊不各寫一份。
+
+**金鑰服務（filet-keysvc）怎麼支援續簽**：除了原本的 `generate`／`address`，多了三個操作。
+- `stage`：替該帳號備一把**預備金鑰**（`agent.next.key`），只回地址；已有預備金鑰時只更新時間、**不重生**。
+- `staged_address`：唯讀，問預備金鑰的地址。
+- `promote`：**轉正**——先把舊的 `agent.key` 硬連結成 `agent.key.retired-<epoch>`，再用 `os.replace` 讓預備檔取代 `agent.key`，全程 `agent.key` 都存在，任何一步失敗它仍是舊檔。
+filet-api 只在**親自查到預備位址已出現在鏈上**之後才呼叫 `promote`，而且端點沒有帳號參數（帳號一律由登入 session 的錢包地址推導），所以一個用戶不可能替別人備金鑰。API 永遠只拿得到地址，拿不到私鑰。
+
+**引擎（filet-follower）怎麼處理**：每輪由 `copytrade/agent_watch.py` 的 `AgentWatch` 檢視授權（鏈上查詢平常約每 10 分鐘一次；續簽進行中、金鑰檔變動或接近到期時每輪都查）——
+- 使用中的金鑰不在鏈上、但正式檔或預備檔在 → 在**進程內**換簽章者（不重啟，因為重啟的第一輪會重算倍率），發 info。
+- 查不到鏈上資料時視為「未知」、沿用上次狀態：**讀不到不等於未授權**。真的不在鏈上才發 critical，並把心跳 `last_cycle.result` 標成 `agent_unauthorized`。
+- 到期前 14／7／3／1 天各發一則 Telegram 提醒；心跳多一個 `agent` 區塊（位址、狀態、到期時刻）。
+- **到期前 15 分鐘自動平倉停跟**：到期時刻落在最後 15 分鐘內時，重用既有的 kill switch 收尾（`killswitch.trip`：撤單 → reduce-only 全平 → 鎖死），鎖的原因是 `agent_expiry`。這個鎖**不看冷靜期、客戶也不能自助解開**；唯一的解法是續簽——引擎看到鏈上出現遠期的新授權後自動刪鎖、依 leader 現況重新建倉。每帳號 env `COPY_AGENT_EXPIRY_FLATTEN=false` 可關掉「觸發」這一半（解鎖照常）。
+
+**客戶端**：儀表板「策略狀態」顯示到期日，剩 30 天內或已到期才出現「重新授權」。續簽＝換一把**新位址**、沿用鏈上同名，簽一次 `approveAgent`（HL 不接受授權仍有效時同位址重簽）；簽完 API 確認上鏈後轉正。操作細節與救援見 `deploy/RUNBOOK.md` §5.8m。
 
 ---
 

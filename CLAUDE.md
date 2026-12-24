@@ -29,6 +29,7 @@ Hyperliquid builder-code 基礎設施 + copytrade orchestrator（Filet M1）。P
    `src/spark/filet/risk_settings.py` 檔頭；**對外開放前仍必須重審本例外**。
    既有正在跑的 follower 一律不動（缺 `COPY_RISK_CONTROLS_ENABLED` 時引擎預設
    True＝維持風控）。
+   2026-12-24 使用者裁決：引擎在代理授權（agent）到期前 15 分鐘會自動 reduce-only 全平並停止跟單（鎖 reason `agent_expiry`；續簽後自動解鎖；`COPY_AGENT_EXPIRY_FLATTEN=false` 可關觸發），見 `deploy/RUNBOOK.md` §5.8m。
 6. 測試全離線：autouse socket-ban（tests/conftest.py）；新測試不得連網、不得真發通知。
 7. **撤銷 leader 一律跑 `scripts/revoke_leader.py`**（冪等、跨精選白名單＋user registry 兩檔、自我驗收 `is_still_permitted` 為 False）。
    ⚠️ 自 2026-07-27 起「刪除白名單條目」**不再等於** `enabled:false`：位址若也在 `user_leaders.json`，刪精選條目只會讓 registry 那筆遞補上來＝撤銷靜默失效。

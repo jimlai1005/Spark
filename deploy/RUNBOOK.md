@@ -3405,6 +3405,280 @@ failed unit > 0、取樣器 20 分沒新資料。去重：首次即發、持續�
   首日 `flagged_total` 約 30–45（既有池內 ≥6,000 筆者會在各自下一次 scan 時被抓）。
 - 既有池內已回補完成的位址在下一次增量頁寫入時評估 H2（高頻位址週期 1–6 小時），首日內應全部處理完。
 
+### 5.8m ⭐⭐⭐ 代理授權到期與續簽（2026-12-24，plan `docs/superpowers/plans/2026-12-24-agent-expiry-renewal.md`；**跟單中，加倍小心**）
+
+**為什麼有這一節**：2026-12-21 一位客戶（`0x438B…dce9`）的代理授權到期，引擎照常運轉、心跳 `last_cycle: ok`、
+告警 0，兩天後 leader 開單沒被鏡射，是客戶自己發現。根因是 HL 的代理授權**會到期**，而舊版引擎不看。
+這一節是營運者遇到「授權快到期／已到期／續簽卡住／被自動平倉」時的查表。
+
+#### 1. 名詞（白話）
+
+| 名詞 | 白話 |
+|---|---|
+| **代理（agent）** | 客戶授權給我們引擎代為下單的「子金鑰」。只能下單，**不能提領或轉帳**。授權寫在鏈上（HL 的 `extraAgents`），**有到期日**。 |
+| **預備金鑰** | 續簽時先生成、等客戶簽完才生效的新子金鑰，檔名 `agent.next.key`。客戶還沒簽之前它只是一個檔，沒有任何權限。 |
+| **轉正** | 把預備金鑰換成正式金鑰：`agent.next.key` 取代 `agent.key`，舊的留成 `agent.key.retired-<epoch>`。由 API 在**親自查到預備位址已在鏈上**之後才做。 |
+| **引擎／follower** | 每位客戶一顆的跟單進程 `filet-follower@<account_id>`。`account_id` ＝ `f` ＋ 客戶地址去掉 `0x`。 |
+| **watcher** | `filet-auto-activate`，每分鐘跑一次，負責「新客戶完成 onboarding 後替他啟動引擎」。**與續簽無關**，它不會替任何人續簽。 |
+| **kill switch（熔斷鎖）** | 狀態根裡的一個檔 `killswitch.tripped`（俗稱 ARM 檔）。檔存在＝引擎只做收尾、不開新倉。各種原因的鎖靠檔內的 `reason` 區分。 |
+| **心跳** | 引擎每輪寫的一份摘要 `/var/lib/filet-exchange/engine/health/<account_id>.json`（API 讀它顯示儀表板與 `/api/ops/health`）。 |
+
+#### 2. 鏈上事實（全部是實測，不是文件推論；plan §1）
+
+| # | 事實 | 對營運的意義 |
+|---|---|---|
+| E1 | 具名代理不帶 `valid_until` → 效期**恰好 90 天** | HL 官網手動簽的授權只有 90 天 |
+| E2 | `agentName` 寫成 `"<名> valid_until <epoch 毫秒>"` 可指定到期；鏈上 `name` 只留 `<名>` | 我們簽的授權一律帶 `valid_until` |
+| E3 | `valid_until` 超過「現在＋180 天」→ 被拒，錯誤字串是誤導性的 `Agent valid_until already expired.` | 我們取 180 天減 1 小時（`approval_valid_until_ms`） |
+| E4 | **授權仍有效時，重簽同一把位址（同名或異名）→ 被拒 `Extra agent already used.`** | 到期前不能在 HL 官網「原位址重簽」續簽；必須換新位址（儀表板的「重新授權」做的就是這件事） |
+| E5 | 新位址＋**同名** → 接受，舊位址立刻失效，`extraAgents` 只剩新的 | 續簽一定沿用鏈上目前的名字，舊金鑰才會被取代 |
+| E6 | 被取代的舊代理送單，錯誤字串兩種：`Must deposit before performing actions. User: 0x…`、`User or API Wallet 0x… does not exist.` | 引擎看到這兩句會立刻重查鏈上（`AGENT_REJECT_PHRASES`） |
+| E7 | 取代後立刻再取代一次 → 被拒 `User has pending agent removal`（持續多久**未量測**） | 連續兩次續簽，第二次會被拒，稍後重試 |
+| E8 | 掛單不受代理取代影響（掛單屬於帳戶，不屬於代理） | 換金鑰的空檔不會掉掛單 |
+| E9 | **到期之後**重簽同一把位址 → 接受（主網 2026-12-23 實測） | 到期後客戶到 HL 官網原位址重簽可以救 |
+| E10 | 到期的代理**不再出現**在 `extraAgents`（查不到到期日） | 「清單裡沒有」＝已到期或被取代，無法區分；「讀不到」是另一回事（見下） |
+| E12 | 先以 `approveAgent(0x000…000)` 移除、約 8 秒後重簽**同一把位址**→ 接受 | **已記錄、未採用**：兩次簽章之間若中斷，follower 會落在無授權狀態 |
+
+回應欄位（E11）：`name`、`address`、`validUntil`（毫秒）。
+
+**讀不到 ≠ 未授權**（設計決定 D5）：`extraAgents` 查詢失敗時，引擎與 API 一律當作 `unknown`——沿用上次已知狀態、
+不告警「已到期」、不顯示「已到期」、不換金鑰。只有「查得到、而且清單裡沒有我們的位址」才是未授權。
+
+#### 3. 系統現在怎麼運作（一段話版）
+
+- **新授權一律 180 天**（減 1 小時）：onboarding 與續簽用同一個函式產生 `agentName`。
+- **引擎每輪**以鏈上 `extraAgents` 為唯一真相：查詢時機是啟動第一輪、每 600 秒、金鑰檔（`agent.key`／`agent.next.key`）
+  變動時、預備檔剛被寫入後 1800 秒內每輪、已知到期時刻前 15 分鐘起每輪、上一輪有掛單被拒且錯誤字串含 E6 片語時。
+- 「使用中」的金鑰不在鏈上，但**正式檔或預備檔**在鏈上 → 引擎在**進程內**換簽章者（不重啟、不重算倍率）。
+- 引擎在「未授權」時 `run_cycle` **照跑**（寫入被交易所拒絕，這是 12-21～12-23 的既有行為），只是多了偵測、告警、心跳。
+- 客戶在儀表板「策略狀態」看得到到期日；剩 ≤30 天或已到期才出現「重新授權」按鈕。到期資訊由 **API 即時查鏈上**
+  （每帳號行程內快取 300 秒，續簽確認時清除），不讀心跳。
+
+**Telegram 告警節奏**（來源 `src/spark/agent_authz.py` 的 `ALERT_THRESHOLDS_DAYS = (14, 7, 3, 1)`、
+`src/spark/copytrade/agent_watch.py`、`scripts/run_copytrade.py`）：
+
+| 事件 | 等級 | dedup_key | 規則 |
+|---|---|---|---|
+| 到期前 14／7／3／1 天 | warn | `agent_expiring_<T>` | 剩餘 ≤ T 天時各一次；引擎在剩 2 天時才啟動只發「3 天」那則，不補發 14、7。文字含錢包地址、到期時刻（UTC）、剩餘天數、「到期前 15 分鐘會自動平倉並停止跟單」。續簽成功（到期日改變）後門檻重新計。發送失敗不記為已發，下次查核重送 |
+| 到期前 15 分鐘（觸發平倉前） | critical | `agent_expiry_flatten` | 預告自動撤單＋全平＋停止跟單，見下方第 8 節 |
+| 授權不在鏈上（已到期或被取代） | critical | `agent_unauthorized` | 第一次發現立即發，之後**每 86,400 秒重發**；文字含使用中的代理位址 |
+| 換用新金鑰成功 | info | `agent_rebound` | 預備或正式檔在鏈上，引擎已換簽章者 |
+| 換用新金鑰失敗 | critical | `agent_rebind_failed` | 引擎仍用舊金鑰，寫入會被拒；看 journal，必要時見第 5 節 |
+| 鏈上讀不到連續 6 次 | warn | `agent_check_unknown` | 只發一次；仍沿用上次已知狀態，**不**判成未授權。檢查 HL info API 連線 |
+| 自動平倉流程拋例外 | critical | `agent_expiry_wind_down_failed` | 部位可能還在、鎖可能沒鎖死，**人工確認**（告警文字內附緊急全平指令） |
+| 續簽後解鎖刪檔失敗 | critical | `agent_renewal_unlink_failed` | 鎖維持，需人工刪檔（第 8 節） |
+
+#### 4. 查法
+
+**(a) 鏈上現況**（公開端點，本機或正式機都能跑；`user` 是客戶**錢包地址**，不是 account_id）：
+
+```bash
+# 主網；測試網主機是 api.hyperliquid-testnet.xyz
+curl -s https://api.hyperliquid.xyz/info -H 'Content-Type: application/json' \
+  -d '{"type":"extraAgents","user":"0x<客戶錢包地址>"}' \
+  | jq -c '.[] | {name, address, validUntil, utc: (.validUntil/1000 | todate)}'
+# 回 [] ＝ 清單裡沒有任何授權（已到期或被取代）；curl 失敗／非 JSON ＝ 讀不到，不是已到期
+```
+
+一次列出所有 follower 的授權到期時刻（`account_id` 去掉開頭的 `f` 再補 `0x` 就是客戶地址）：
+
+```bash
+for u in $(systemctl list-units 'filet-follower@*' --no-legend --plain | awk '{print $1}'); do
+  id=${u#filet-follower@}; id=${id%.service}
+  echo "== $id"
+  curl -s https://api.hyperliquid.xyz/info -H 'Content-Type: application/json' \
+    -d "{\"type\":\"extraAgents\",\"user\":\"0x${id#f}\"}" \
+    | jq -c '.[] | {name, address, utc: (.validUntil/1000 | todate)}'
+done
+```
+
+**(b) 引擎看到的**（心跳 `agent` 區塊；狀態根是 0700，所以要 sudo）：
+
+```bash
+sudo jq '{agent, killswitch_tripped, halt: .risk.halt, last_cycle}' \
+  /var/lib/filet-exchange/engine/health/<account_id>.json
+```
+
+`agent` 五個欄位：`known`（引擎是否曾成功查到鏈上；`false`＝無監看或從未成功）、`status`（`authorized`／`unauthorized`／
+`unknown`）、`address`（引擎判定該用的代理位址，小寫）、`valid_until_ms`、`checked_at_s`（最後一次**成功**讀到鏈上的時間）。
+`last_cycle.result == "agent_unauthorized"` ＝引擎判定授權不在鏈上（儀表板 `status.signal_source_ok` 會因此是 false）。
+舊版引擎的心跳沒有 `agent` 鍵，面板上兩格顯示未知，不是錯誤。
+
+**(c) 面板**：`/api/ops/health` 是 admin 錢包登入的瀏覽器 session 才打得開（ssh 的 curl 拿不到，見 §5.8l）。
+`followers[]` 每列多兩格：`agent_status`、`agent_valid_until_ms`（心跳無此欄位 → 兩者 `null`）。
+客戶看到的 `/api/me/dashboard` → `status.agent`：`{known, authorized, valid_until, days_left, renewable}`。
+
+**(d) 引擎的告警去重狀態檔**：`/opt/filet/state/<account_id>/var/copytrade/agent_alerts.json`
+（`{"valid_until_ms", "sent": [已發的天數門檻], "unauthorized_alerted_at_s", "unknown_streak"}`）。
+讀不到或格式壞時引擎當作全新狀態，最壞結果是重發一次告警，**不會**影響跟單。
+
+```bash
+sudo cat /opt/filet/state/<account_id>/var/copytrade/agent_alerts.json
+```
+
+**(e) 金鑰檔與各自的位址**（只印位址，不印私鑰；金鑰目錄是 `filet-engine` 的 0700）：
+
+```bash
+sudo ls -l /etc/filet/keys/<account_id>/        # agent.key、agent.next.key（續簽中才有）、agent.key.retired-<epoch>（轉正過才有）
+sudo -u filet-engine /opt/filet/spark/.venv/bin/python -c '
+import glob
+from eth_account import Account
+for p in sorted(glob.glob("/etc/filet/keys/<account_id>/agent*key*")):
+    print(p.rsplit("/", 1)[1], Account.from_key(open(p).read().strip()).address.lower())
+'
+```
+
+把這裡的位址與 (a) 的 `address` 對照，就知道哪一把在鏈上。**絕不要 `cat` 金鑰檔。**
+
+#### 5. 部署順序與理由（跟單中）
+
+整包部署照 §3.2（兩段 rsync、chown ubuntu → uv sync → chown root）。**重啟順序與 §9.2 不同，照這裡**：
+
+```bash
+sudo systemctl restart filet-keysvc.service && sudo systemctl status filet-keysvc.service --no-pager   # 1. 金鑰服務
+sudo systemctl restart filet-api.service    && sudo systemctl status filet-api.service --no-pager      # 2. API
+/opt/filet/spark/deploy/reload_follower.sh                                                             # 3. 逐一重啟 follower
+NEXT_PUBLIC_SITE_ORIGIN="https://trade.filet.app" bash /opt/filet/spark/deploy/ops/web_build_swap.sh     # 4. 前端（§4.2）
+```
+
+- **為什麼 keysvc 在最前**：新 API 會對金鑰服務發 `stage`／`staged_address`／`promote` 三個新操作；舊 keysvc 不認得。
+- **為什麼 API 在 follower 之前**：兩個方向都相容（新 API 讀舊心跳＝`agent` 兩格為 null；舊 API 讀新心跳＝`read_heartbeat`
+  不驗欄位集，多出的 `agent` 鍵被忽略），所以順序不是為了相容，而是讓客戶在引擎升級之前就已經看得到到期日與續簽。
+- **為什麼前端在最後**：它呼叫的兩個新端點（`/api/me/agent/renewal/payload`、`/api/me/agent/renewal/confirm`）要先存在。
+- ⚠️⚠️ **引擎重啟的第一輪會重算倍率，有倉位先評估**：重啟前先看該 follower 目前有沒有倉位與掛單、leader 是否剛動作；
+  `reload_follower.sh` 是逐個重啟（間隔 3 秒），不要改成同時重啟全部。這與一般 follower 重啟的注意事項相同，只是這次**必須**重啟
+  每一顆才會啟用新監看。
+- ⚠️ **部署前先跑 §4(a) 的一次列出**，確認沒有 follower 的授權剩餘 ≤15 分鐘或已過期：新引擎一啟動第一輪就會查鏈上，
+  剩餘 ≤15 分鐘會**立刻自動平倉**（第 8 節）。已知案例（2026-12-24 時點）：`0x6b3e7…c232c` 授權 2026-12-27 14:45 UTC 到期，
+  使用者裁決（U4）它不趕本功能、到期後由錢包主人到 HL 官網手動重簽——**若在它到期前升級該顆引擎，引擎會在 14:30 UTC 自動平倉停跟**，
+  錢包主人重簽後（E9）才會自動恢復。要避開就等它重簽之後再重啟那一顆，或自行決定接受。
+- 新增 env 只有 `COPY_AGENT_EXPIRY_FLATTEN`（可省略，缺省＝開），不需要改任何 unit 檔或範本。
+- 部署後驗收：每顆 follower 的心跳 `agent.known == true`、`agent.status == "authorized"`、`agent.address` 等於鏈上的一個位址
+  （§4(b)）；`sudo journalctl -u 'filet-follower@*' --since '10 min ago' -p warning` 沒有 HL 429（引擎基準查詢頻率是每顆每 600 秒一次，
+  平倉視窗與續簽視窗內每輪一次，**權重未量測**）。
+
+#### 6. 手動救援
+
+**(甲) 客戶已簽新位址、但引擎沒換**（心跳 `agent.address` 仍是舊位址，或 `agent_unauthorized` 持續）：
+
+1. §4(a) 查鏈上：新位址（§4(e) 的 `agent.next.key` 或 `agent.key` 位址）在不在 `extraAgents`？**不在**＝客戶其實還沒簽成功，
+   不是我們的問題（客戶端會看到 HL 回的錯誤訊息，例如第 6 節(丙)）。
+2. 在鏈上、但引擎沒換：先看是不是收到了 `agent_rebind_failed` 或 `agent_check_unknown`（前者看 journal 原因，後者查 HL 連線）。
+3. 輕量催促（不重啟）：`sudo -u filet-engine touch /etc/filet/keys/<account_id>/agent.next.key`——檔案簽名（inode＋mtime）一變，
+   引擎下一輪就重查並換用。若預備檔已不存在（已轉正），金鑰檔早已變動、引擎本來就會重查，這一步不適用。
+4. 還是不換 → 最後手段是重啟該 follower：`sudo systemctl restart filet-follower@<account_id>`。啟動時引擎以 `agent.key` 為使用中、
+   發現預備檔在鏈上就會換。⚠️ **重啟第一輪會重算倍率，有倉位先評估**（見第 5 節）。
+
+**(乙) 轉正失敗**（客戶已在鏈上換新位址，但 `agent.next.key` 還在、`agent.key` 還是舊的）：
+
+- 通常**不需要處理**：引擎能直接用預備檔（D8），API 在客戶下一次打開儀表板或按確認時會再試一次轉正；只有 API 轉正失敗才會留下這個狀態。
+  `status.agent` 仍會顯示 `authorized: true`（以鏈上為準）。
+- 轉正的順序是「先把 `agent.key` 硬連結成 `agent.key.retired-<epoch>`，再 `os.replace` 預備檔」，全程 `agent.key` 存在。所以：
+  - 只做了第一步（`agent.key.retired-*` 與 `agent.key` 是同一個 inode、`agent.next.key` 還在）→ 無害，下次轉正會接續。
+  - 做完第二步但 keysvc 回報錯誤（`agent.next.key` 已消失、`agent.key` 是新位址）→ API 比對 `keysvc.address` 後會自動修正 DB。
+- 要把 `agent.key` **還原**成舊的（只在確認舊位址**仍在鏈上**、而新的不在時才做）：
+
+```bash
+# 以 filet-engine 身分、用 rename 保持 agent.key 永遠存在（cp -p 保留 600）
+sudo -u filet-engine sh -c 'cd /etc/filet/keys/<account_id> \
+  && cp -p agent.key.retired-<epoch> agent.key.restore && mv agent.key.restore agent.key'
+```
+
+  還原後引擎偵測到金鑰檔變動會重查；API 下一次解析會把 DB 位址自癒回來（§4(e) 驗證位址）。
+
+**(丙) `User has pending agent removal`（E7）**：客戶剛簽過一次、馬上又簽第二次被 HL 拒。我們這邊**什麼都不用做**：
+預備金鑰仍在（`stage` 冪等，重按不會重生）；請客戶**稍後**再按一次「重新授權」。持續多久**未量測**；若客戶反覆被拒超過數小時再回來查。
+
+**(丁) 引擎進入「未授權」且客戶不會用儀表板**：請客戶到 HL 官網（`https://app.hyperliquid.xyz/API`）**原位址重簽**。
+⚠️ 限制：**只有已到期才行（E9）**；授權還有效時重簽同一位址會被拒（E4：`Extra agent already used.`）。官網重簽不帶 `valid_until`，
+所以只有 **90 天**（E1），並且 90 天後又會到期；之後請他改用儀表板續簽（180 天）。重簽成功後引擎在下一輪看到使用中位址回到鏈上 → `authorized` →
+若有 `agent_expiry` 的鎖會自動解除（第 8 節）。
+
+#### 7. `agent.key.retired-*` 的清理原則
+
+- 每次轉正會留一個 `agent.key.retired-<epoch>`（epoch 秒）＝被取代的舊正式金鑰。**程式不會自動刪**（刻意：它是第 6 節(乙)的還原來源）。
+- 它們是私鑰檔，權限與 `agent.key` 一樣（目錄 700、檔 600、`filet-engine` 所有），**不要複製出該目錄、不要貼進任何對話或 ticket**。
+- 清理前先確認：用 §4(e) 的指令印出它的位址，再用 §4(a) 確認該位址**不在** `extraAgents`（被取代的舊位址在同名取代後立刻失效，E5）。
+  只有「不在鏈上」且距轉正已超過一個你覺得夠的觀察期（建議至少 7 天，期間沒有 `agent_unauthorized`），才刪那一個檔：
+
+```bash
+sudo -u filet-engine rm /etc/filet/keys/<account_id>/agent.key.retired-<epoch>
+```
+
+- **絕不刪** `agent.key`、`agent.next.key`。位址仍在 `extraAgents` 的 retired 檔不要刪。
+
+#### 8. 到期前 15 分鐘自動平倉停跟（U5，使用者裁決 2026-12-24）
+
+**為什麼**：授權一過期，引擎就無法下單，既有部位沒人管。所以在到期前最後 15 分鐘先走一次**既有**的受控收尾（`killswitch.trip`：
+先寫鎖 → 撤全部掛單 → reduce-only 全平 → 覆寫鎖 → 告警），不是另一套平倉邏輯。
+
+**觸發條件**（`scripts/run_copytrade.handle_agent_expiry`，常數 `EXPIRY_FLATTEN_LEAD_S = 900`，全部同時成立）：
+
+1. 使用中代理的已知到期時刻 `vu` 滿足 `0 < vu − 現在 ≤ 900 秒`（`in_flatten_window`）；
+2. 本輪授權狀態是 `authorized`，或 `unknown` 但帶著**上次成功讀到**的 `vu`（到期時刻是該位址的鏈上常數，讀不到不代表它變了）；
+3. 目前沒有任何鎖（`is_tripped` 為假）；
+4. `COPY_AGENT_EXPIRY_FLATTEN` 不是 `false`。
+
+視窗內引擎**每輪**重查鏈上，所以若客戶在最後 15 分鐘內完成續簽（換到新金鑰、到期日延後），就不會平倉。
+`vu` 已過（≤ 0）**不觸發**（已無法下單，平倉單只會被拒）；`unauthorized` 不觸發。**沒有部位也照樣寫鎖**：最後 15 分鐘不得再開新倉。
+觸發時先發 critical `agent_expiry_flatten` 預告，再執行收尾。
+
+**鎖**：`/opt/filet/state/<account_id>/var/copytrade/killswitch.tripped`，檔內 `reason` ＝ `agent_expiry`（`killswitch.REASON_AGENT_EXPIRY`）：
+
+```bash
+sudo jq '{reason, tripped_at, phase}' /opt/filet/state/<account_id>/var/copytrade/killswitch.tripped
+```
+
+這個 reason **不在**冷靜期自動恢復清單、也不在客戶自助解鎖清單：冷靜期過了不會解、客戶的「立即恢復跟單」也解不開
+（心跳 `risk.halt.resumable` 為 false）。**唯一的解法是續簽。**
+
+**解鎖條件**（`killswitch.rearm_after_agent_renewal`，每輪在視窗外檢查）：鎖的 `reason` 是 `agent_expiry`，**且**本輪判定
+`authorized`、`vu − 現在 > 900 秒`（＝已續簽到遠期）→ 自動刪鎖、發 info「代理授權已更新，解除到期鎖定、恢復跟單」，下一輪起照常跟單
+（依 leader 現況重新建倉，需要承擔重新進場的成本）。其他 reason 的鎖（回撤、成本熔斷、leader 撤銷、owner_close、營運緊急停機）一律不動。不清任何高水位。
+鎖的 `phase` 若停在 `flatten_in_progress`（收尾中途崩潰）屬於既有情況，見 §5.5.4 末段。
+
+**關閉開關 `COPY_AGENT_EXPIRY_FLATTEN=false`**（每帳號，寫在 `/etc/filet/followers/<account_id>.env`，**不熱載入，改完要重啟該 follower**）：
+
+- **只關「觸發平倉」**，**不關「續簽後解鎖」**（plan R7）：關掉之後，已存在的 `agent_expiry` 鎖在續簽後仍會自動解除。
+- 其餘監看（偵測、告警、換金鑰、心跳）照舊。
+- 缺省＝開；寫 `false` 才關。要全面關掉就對每個 follower 的 env 各加一行並逐一重啟。
+
+**誤觸後的人工處置**（鎖了但授權其實沒有要到期／客戶已續簽但沒解開）：
+
+1. 先確認鏈上授權真的有效且到期日在 15 分鐘以後：§4(a)。**沒確認就不要動鎖。**
+2. 若引擎本來就會自動解鎖（授權已續簽到遠期），等一輪即可，不用動手。
+3. 若到期日仍在 15 分鐘視窗內（例如誤判）：**先**關開關——env 加 `COPY_AGENT_EXPIRY_FLATTEN=false` 並重啟該 follower
+   （部位已被平掉，重算倍率的風險很低，但仍照第 5 節確認），**再**刪鎖。順序反過來會在下一輪被再次平倉。
+4. 刪鎖（等同人工 re-arm；既有 kill switch 段落〔§5.5 下架 leader、§5.5.4〕寫的也是「刪 ARM 檔」。引擎每輪都重新檢查鎖檔是否存在，
+   而它自己的續簽解鎖路徑就是在進程內 unlink 同一個檔，所以**刪檔本身不需要重啟**）：
+
+```bash
+sudo rm /opt/filet/state/<account_id>/var/copytrade/killswitch.tripped
+sudo journalctl -u filet-follower@<account_id> --since '3 min ago' --no-pager -o cat | tail   # 確認無 Traceback
+```
+
+5. 事後確認心跳 `killswitch_tripped` 變回 `false`（§4(b)），且客戶儀表板不再顯示「已停止」。
+
+**代價與殘留（已知並接受）**：客戶若拖到最後 15 分鐘才續簽，部位會先被平掉（實現損益、付手續費），續簽後再依 leader 現況重新建倉；
+所以 14／7／3／1 天的提醒文字都寫明這件事。仍會留下無人管理部位的情形：引擎在最後 15 分鐘沒在跑、平倉單被交易所拒絕或部分成交
+（走既有殘留暴險告警）、`COPY_AGENT_EXPIRY_FLATTEN=false`、授權不是自然到期而是被客戶在別處取代或移除（沒有預告）。
+
+#### 9. 客戶會看到什麼（plan R11／Task 7B）
+
+- **到期前 15 分鐘起**（自動平倉後）：儀表板「策略狀態」徽章是「已停止」；**到期後**徽章改為「授權已到期」（中性灰，不是紅框）。
+- 策略狀態卡多一行中性說明：「授權到期前，系統已自動平倉並停止跟單；重新授權後會自動恢復。」
+- **不會**顯示「已完成平倉並撤銷」那張指引卡——那張卡是給客戶自己按「平倉並撤銷」的人看的，內容會引導他去 HL 移除 API wallet，與這裡「續簽後自動恢復」相反。
+- 設定頁風控區顯示一段中性提示（不是告警框）：「跟單目前因授權到期而停止（系統已在到期前自動平倉），不是風控門檻被觸發。重新授權後會自動恢復。」
+  並附連結回儀表板；不顯示觸發原因、冷靜期、預計自動恢復時間、恢復按鈕。`/api/me/risk` 的 `halted.resume_at` 在此原因下一律為 `null`。
+- 判定來源：心跳 `risk.halt.reason == "agent_expiry"`（引擎 `killswitch.halt_status` 產出），API 投影成 `/api/me/dashboard` 的
+  `status.halt_reason`（只有 `"agent_expiry"` 或 `null` 兩種值，且心跳必須新鮮、`killswitch_tripped` 為 true）。其他原因的熔斷呈現**逐字不變**。
+- 到期前 ≤30 天起「重新授權」按鈕出現（已到期時為主要樣式）；標籤旁有 `ⓘ` 說明（hover／focus／點擊才展開）。客戶點「重新授權」→ 錢包簽一次
+  `approveAgent` → 儀表板自動確認並更新到期日；客戶不需要做任何其他事。
+
+#### 10. 到期後「到 HL 官網手動重簽」這條既有救援路徑的限制
+
+見第 6 節(丁)：到期**後**才能原位址重簽（E9）；到期**前**重簽同一位址會被拒（E4），要續簽只能走儀表板（換新位址）；官網重簽沒有 `valid_until`，只有 90 天（E1）。
+
 ## 6. nginx + certbot
 
 ```bash
@@ -3620,6 +3894,9 @@ sudo systemctl status filet-dashboard.service --no-pager
 # follower 一律用既有腳本滾動重啟（單一失敗不中止其餘）：
 /opt/filet/spark/deploy/reload_follower.sh
 ```
+
+> 部署「代理授權到期與續簽」那一版時，重啟順序是 keysvc → api → follower → 前端（dashboard 最後），
+> 與上面不同，理由與部署前檢查見 §5.8m 第 5 節。
 
 > ⚠️ **`reload_follower.sh` 的執行位元**（2026-07-19 實機重新部署發現）：repo 內原本是
 > `644`，直接呼叫會得到 `Permission denied`／`command not found`。已在 repo 裡 `chmod +x`
