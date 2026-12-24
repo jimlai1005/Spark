@@ -18,6 +18,7 @@ const submitToHl = vi.fn();
 const postAgentRenewalPayload = vi.fn();
 const postAgentRenewalConfirm = vi.fn();
 let chainIdMock: number | undefined = 42161;
+let readyMock = true;
 let walletStatusMock: "connected" | "disconnected" | "connecting" | "reconnecting" = "connected";
 const loginStart = vi.fn();
 const loginChoose = vi.fn();
@@ -31,7 +32,7 @@ vi.mock("@/lib/useSignTypedData", () => ({
   useSignTypedData: () => ({
     signRaw: (...a: unknown[]) => signRaw(...a),
     chainId: chainIdMock,
-    ready: true,
+    ready: readyMock,
   }),
 }));
 vi.mock("wagmi", () => ({ useAccount: () => ({ status: walletStatusMock }) }));
@@ -109,6 +110,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   calls.length = 0;
   chainIdMock = 42161;
+  readyMock = true;
   walletStatusMock = "connected";
   loginMock.phase = "idle";
   loginMock.error = null;
@@ -532,6 +534,14 @@ describe("AgentAuthRow — 錢包未連接時的重新連接（裁決 R20，Task
       expect(screen.getByRole("button", { name: c.renewBtn })).toBeDisabled();
       expect(screen.queryByText(c.reconnectBtn)).toBeNull();
     });
+
+  it("(b2) 已連線、有 chainId 但簽名用的 client 還沒就緒（ready=false）→「重新授權」disabled、不出現 reconnectBtn", () => {
+    // 連線剛還原的瞬間：這時讓按鈕可按，按下會直接得到「wallet not ready」的錯誤。
+    readyMock = false;
+    renderRow(EXPIRED);
+    expect(screen.getByRole("button", { name: c.renewBtn })).toBeDisabled();
+    expect(screen.queryByText(c.reconnectBtn)).toBeNull();
+  });
 
   it("(c) disconnected → 連上後 rerender：變回「重新授權」可按；此時按下才走續簽（payload 1 次）", async () => {
     disconnect();
