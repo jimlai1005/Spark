@@ -3405,7 +3405,7 @@ failed unit > 0、取樣器 20 分沒新資料。去重：首次即發、持續�
   首日 `flagged_total` 約 30–45（既有池內 ≥6,000 筆者會在各自下一次 scan 時被抓）。
 - 既有池內已回補完成的位址在下一次增量頁寫入時評估 H2（高頻位址週期 1–6 小時），首日內應全部處理完。
 
-### 5.8m ⭐⭐⭐ 代理授權到期與續簽（2026-12-24，plan `docs/superpowers/plans/2026-12-24-agent-expiry-renewal.md`；**跟單中，加倍小心**）
+### 5.8m ⭐⭐⭐ 代理授權到期與續簽（2026-12-24，plan `docs/superpowers/plans/2026-12-24-agent-expiry-renewal.md`；**跟單中，加倍小心**）——**已於 2026-12-24 13:37–13:45Z 部署 `daa9f74`**（記錄見附錄 B）
 
 **為什麼有這一節**：2026-12-21 一位客戶（`0x438B…dce9`）的代理授權到期，引擎照常運轉、心跳 `last_cycle: ok`、
 告警 0，兩天後 leader 開單沒被鏡射，是客戶自己發現。根因是 HL 的代理授權**會到期**，而舊版引擎不看。
@@ -3490,6 +3490,9 @@ failed unit > 0、取樣器 20 分沒新資料。去重：首次即發、持續�
 | 續簽後解鎖刪檔失敗 | critical | `agent_renewal_unlink_failed` | 鎖維持，需人工刪檔（第 8 節） |
 
 #### 4. 查法
+
+> ⚠️ **正式機沒有裝 `jq`**（2026-12-24 部署時發現）：本節帶 `jq` 的指令在正式機上會 `command not found`。
+> `extraAgents`／`clearinghouseState` 是公開端點，改在本機跑；讀心跳與狀態檔改成 `sudo cat <檔> | python3 -m json.tool`（或 `python3 -c` 取欄位）。
 
 **(a) 鏈上現況**（公開端點，本機或正式機都能跑；`user` 是客戶**錢包地址**，不是 account_id）：
 
@@ -3589,6 +3592,8 @@ NEXT_PUBLIC_SITE_ORIGIN="https://trade.filet.app" bash /opt/filet/spark/deploy/o
     處置見第 6 節(乙)的「還原」（舊金鑰留在 `agent.key.retired-*`）。
     **結論：「跳過」不是零風險的保守選項**——升級與跳過各有風險，兩個選項的風險並列，交使用者決定（R12、R18）；
     主線程的建議是全部一起升級。
+    **→ 2026-12-24 使用者裁決：全部一起升級**（原話「看起來沒問題啊，部署上正式吧」）。兩顆引擎當日都已是新版；
+    `0x6b3e7…` 若沒有在 2026-12-27 14:30 UTC（台北 22:30）前用儀表板「重新授權」續簽，會在那一刻自動平倉並停止跟單，重簽後自動恢復。
 - **要跳過某一顆（例如 `0x6b3e7…`）**：`reload_follower.sh` 一律重啟全部、沒有排除參數，所以跳過要改用逐一重啟並排除單顆
   （把 `<要跳過的 account_id>` 換成該顆的 account_id，例如 `f` ＋ 地址去掉 `0x`）：
 
@@ -4672,3 +4677,26 @@ T2 上線後 7 小時三個 follower `NRestarts` 0、journal 零 traceback／err
 已知行為：每次重啟（含日後任何部署）第一輪會重算倍率，漂移超過 8% 時有一次調整——**有倉位時部署前先評估**。每個 follower 每輪多一次 `portfolio` 查詢（HL 權重 20）。
 回滾＝把 `/tmp/leqbak-20261123/` 的八個檔 `install` 回原路徑（三個新檔可留著，無人 import）再跑 `reload_follower.sh`（回到 `de4a816`＝perp `accountValue` 當分母、無鎖定；`/tmp` 重開機會清，清掉後用 `git show de4a816:<路徑>`）。
 回滾同樣要在無倉位時做。未處理（另案）：統一帳戶的 follower（`fd149b…`：引擎讀到本金 0、不跟單；plan 草稿 `docs/superpowers/plans/2026-11-23-unified-follower-equity.md`）、探索頁以 perp `accountValue` 算的指標。
+
+**2026-12-24 部署（commit `daa9f74`，13:37–13:45 UTC，整包部署；代理授權到期監看＋換新金鑰續簽＋到期前 15 分鐘自動平倉停跟）：** plan
+`docs/superpowers/plans/2026-12-24-agent-expiry-renewal.md`、營運查表 §5.8m、五輪審核報告 `docs/superpowers/research/2026-12-24-agent-expiry-review-round{1..5}.md`。
+事故：2026-12-21 `0x438B…dce9` 的 HL 代理授權到期（具名代理不帶 `valid_until` 只有 90 天），引擎照常運轉、心跳 ok、零告警，兩天後客戶自己發現沒跟單。
+內容：(1) 新授權一律帶 `valid_until`＝180 天減 1 小時；(2) 引擎每輪以鏈上 `extraAgents` 為準監看授權（到期前 14／7／3／1 天 warn、不在鏈上 critical、心跳新增 `agent` 區塊）；
+(3) 到期前 15 分鐘走既有受控收尾（撤單＋reduce-only 全平＋鎖 `agent_expiry`），續簽後自動解鎖；(4) 續簽＝金鑰服務備一把新金鑰（`agent.next.key`）→ 客戶在儀表板簽一次 `approveAgent`（同名取代）→
+API 親自查到鏈上才轉正 → 引擎進程內換簽章者，不重啟；(5) 儀表板「策略狀態」常駐到期日，剩 ≤30 天或已到期出現「重新授權」，錢包未連接／不在 Arbitrum 時按鈕改為「重新連接錢包」／「切換到 Arbitrum」。
+使用者裁決：U1–U6（plan §2）；部署與「兩顆引擎一起升級」於 2026-12-24 同意（原話「看起來沒問題啊，部署上正式吧」）。
+驗證（部署前）：離線全套 4205 passed、ruff 0 錯；前端 965 passed、typecheck 0 錯；五輪 `reviewer` 審核後 0 Critical／0 Warning；測試網整合測試（換金鑰全流程）1 passed；假錢包在本機正式 build 實走九個情境全過。
+程序 §3.2＋§5.8m 第 5 節：前提——`DEPLOYED_VERSION` 為 `d225172`、無維護旗標、無 `/tmp/spark-sync`、`systemctl --failed` 空、近 6 小時 sudo 記錄只有排程取樣、本機另兩個 session 屬 vault 專案且閒置。
+main ff 到 `daa9f74` 並 push → 以該 commit 的乾淨 worktree 做第一段 rsync → **`diff -rq` 對正式機**：執行期程式碼的差異全部落在 `git diff d225172 daa9f74` 清單內，其餘只有歷次熱修沒帶上的測試檔／文件／探針腳本與 `web/package.json` 一行 script，正式機上沒有會被 `--delete` 刪掉的檔 →
+備份 `/home/ubuntu/deploy-bak/pre-daa9f74-20261224.tgz`（`src`、`scripts`、`deploy`、`web/src`、`web/package.json`、`DEPLOYED_VERSION`；ubuntu 600）→ 第二段 rsync 13:37:01Z → chown／chmod（排除 `var/`；`uv.lock` mtime 不變、`var/filet` owner 不變、非 root 檔 0）→
+依賴沒變，**未跑 `uv sync`、未跑 `npm ci`** → `filet-engine` user import 新模組 OK →
+`filet-keysvc` 13:37:26Z（自 2026-07-27 以來第一次重啟）→ `filet-api` 13:37:29Z（2 秒後 `/api/public/stats` 200；兩個續簽端點未登入由 404 變 401；這次重啟同時讓 API 首次載入 11-22／11-23 熱修過的共用模組）→
+**逐顆**重啟 follower 並各觀察三輪：`f438b3…` 13:37:43Z、`f6b3e7…` 13:40:44Z（沒有用 `reload_follower.sh`，為了每顆之間看完三輪）→ `web_build_swap.sh` 13:43:40–13:45:16Z（build 91 秒、BUILD_ID `7D3KYXJFdH4mfISzjckSa`→`04CbJUaShJwTxPKosLLDI`、健康檢查通過）→ `DEPLOYED_VERSION`=`daa9f742882cfb3042822118dd8e28435b3f0d1e`。
+**有倉位下重啟的評估**（重啟第一輪會重算倍率）：leader `0xfb9c…9760` 空 0.02 BTC（帳戶總值 $516、最後成交 08:32Z）；`f438b3…` 空 0.07515（算式 0.07394，偏離 +1.6%）、`f6b3e7…` 空 0.00327（算式 0.00348，偏離 −6.0%），都在 8% 容許範圍內 → 重啟後兩顆三輪皆 `no_action`，倉位與 reduce-only 掛單張數不變。
+驗證（部署後）：五個 unit `active`、`NRestarts` 0、`systemctl --failed` 空；兩顆心跳 `agent.known=true`、`status=authorized`、`address` 與鏈上一致（`f438b3…`：`0x8497…2a67`，到期 2027-06-21T19:24:40Z；`f6b3e7…`：`0x9d3e…9a71`，到期 2026-12-27T14:45:09Z）；
+follower journal warning 0 則、API／keysvc 無 Traceback；bundle 內含新文案；對外 `/`、`/dashboard`、`/settings`、`/strategies`、`/explore` 皆 200；`filet_regression_check --http --ssh` **67/67 PASS**。
+`f6b3e7…` 啟動時剩 3.04 天，引擎的告警去重檔記為已發到期提醒（`agent_alerts.json` 的 `sent: [7, 14]`；送出成功才會記入，Telegram 端是否收到未另外核對）；之後還會在剩 3 天、1 天各發一則。
+**未驗證**：真實錢包擴充套件（MetaMask／Rabby）在正式站按「重新授權」的全流程、主網上的實際換金鑰續簽（只有測試網）；第一位續簽的客戶就是主網首例，屆時照 §5.8m 第 4 節核對鏈上位址、金鑰檔與心跳。
+已知待觀察：`f6b3e7…` 若未在 2026-12-27 14:30 UTC 前續簽會自動平倉停跟（U5 的預期行為）；`agent_expiry` 鎖期間既有兩則 TG 訊息文字仍寫人工處理（§5.8m 第 8 節，未改）；正式機沒有 `jq`（§5.8m 第 4 節已加註）。
+回滾＝本機 `git worktree add <暫存> 2f77e8e` 後照 §3.2 兩段 rsync（或解 `/home/ubuntu/deploy-bak/pre-daa9f74-20261224.tgz` 回 `/opt/filet/spark`）→ 重啟 keysvc、api、逐顆 follower → `web_build_swap.sh --rollback`（`.next-prev` 還在時）。
+⚠️ 回滾前先確認**沒有客戶已經用儀表板續簽**（`/etc/filet/keys/<id>/` 有 `agent.next.key` 或 `agent.key.retired-*`＝已換過金鑰）：舊版引擎只讀 `agent.key`、不監看授權，換過金鑰的帳號回滾後要逐一核對 `agent.key` 位址在鏈上；有倉位時同樣先評估倍率重算。
