@@ -847,6 +847,62 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 4. 第三輪存活的四個變異的等價版（空單當清空、只剩一張掛單當清空、觸發單不算掛單、只看第一個部位——現在位置在 `account_is_flat`）全部被抓到；另做：(i) `assetPositions` 缺鍵改回預設 `[]`、(ii) 拿掉 `marginSummary` 檢查、(iii) 掛單不是 list 時當成空、(iv) `confirm_expiry_lock_flat` 把例外當成清空、(v) 拿掉成功時的 log。列出各自轉紅的測試名（還原用寫回原內容，不用 `git checkout`）。
 5. `git diff ff56eb0 -- src/spark/copytrade/loop.py` 為空；`git diff main -- src/spark/exchange/hyperliquid.py` 只有新增的方法（既有 `get_positions`／`get_open_orders` 零改動）；`orders.py`／`positions.py`／`sizing.py`／`scale_latch.py` 相對 main 零改動；沒有新增任何交易所寫入。
 
+### Task 11-fix4（@inline）：第四輪審核 C1——「確認清空」不能建立在單一時間點的兩次分開讀取上（報告 `docs/superpowers/research/2026-12-26-agent-expiry-lock-alerts-review-round4.md`）
+
+**第四輪 C1（主線程已重現 `probes-t11r4/p1_read_order_race.py race`）**：`account_is_flat` 先讀部位、後讀掛單。自動平倉時若有一張掛單撤單失敗，之後某一輪確認時這張單剛好在兩次讀取之間成交，
+部位讀取看到「無部位」、掛單讀取看到「無掛單」，帳戶被判成清空 → 寫標記 → 永久靜音並發出不實的「已向交易所確認無永續部位、無掛單」。
+「一次觀察就當成事實」這一類錯第四次出現（鎖檔內容 → 鎖檔 phase → 格式不對的回應 → 兩次讀取不同時間點），本輪改成結構性條件：**永久靜音必須建立在跨輪次、連續多次的正面讀取上**。
+
+**裁決 R28（實作不得更動）**：
+
+1. **讀取順序對調**（`src/spark/exchange/hyperliquid.py` 的 `account_is_flat`）：先 `self._info.frontend_open_orders(address)`、後 `self._info.user_state(address)`。
+   理由寫進 docstring：先確認「沒有掛單」之後，既有掛單就不可能再變出部位；後讀的部位看得到在那之前成交的一切。兩個回應都必須**完整驗證格式**後才回傳（掛單非空時仍要讀並驗證帳戶狀態；任何一邊格式不對一律 `ValueError`）。
+   判定條件、錯誤訊息、驗證項目一律不變。docstring 的範圍說明改正：`frontendOpenOrders` 不帶 dex 時**包含客戶自己的現貨掛單**，有現貨掛單時回 False（方向是維持大聲，刻意接受）。
+   `get_positions`／`get_open_orders` 仍然一個字不准改。
+2. **跨輪次連續確認**（`scripts/run_copytrade.py`；常數放 `src/spark/copytrade/killswitch.py`）：
+   - 常數：`EXPIRY_FLAT_CONFIRM_READS = 3`、`EXPIRY_FLAT_CONFIRM_MIN_GAP_S = 30`、`EXPIRY_FLAT_GRACE_S = 300`。
+   - `killswitch.py` 新增 `expiry_flat_pending_tripped_at(root: Path) -> str | None`：pending（定義同現有 `expiry_flat_check_pending`）時回該鎖的 `tripped_at` 字串，否則 None；絕不 raise。`expiry_flat_check_pending(root)` 改為 `expiry_flat_pending_tripped_at(root) is not None`（行為不變）。
+   - `scripts/run_copytrade.py`：把 `confirm_expiry_lock_flat` 改成一個**帶記憶體狀態的小類別**（名稱自訂，例如 `ExpiryFlatConfirmer(adapter, ex, state_root, *, monotonic_fn=time.monotonic)`，`__call__()` 或 `.run()` 每輪呼叫一次；
+     `main` 裡建一個、`cycle()` 在原呼叫點呼叫）。狀態只有兩個欄位：目前追蹤的 `tripped_at`、連續次數 `streak`（外加上一次計入的單調時鐘時刻）。規則：
+     a. 不 pending → `streak = 0`、不讀交易所。
+     b. pending 但 `tripped_at` 與追蹤中的不同 → 先 `streak = 0`、改追蹤新的。
+     c. `streak > 0` 且距上一次**計入**的讀取不到 `EXPIRY_FLAT_CONFIRM_MIN_GAP_S` 秒 → 本輪不讀、不加、不歸零（防輪距被設得很短時三次讀取擠在同一瞬間）。
+     d. 讀一次 `adapter.account_is_flat(ex.my_address)`（**每輪最多一次**）：拋任何例外 → `logger.warning`、`streak = 0`；回傳值 `is not True` → `streak = 0`；`is True` → `streak += 1`、記下時刻。
+     e. `streak >= EXPIRY_FLAT_CONFIRM_READS` → 呼叫 `mark_expiry_lock_flat(state_root)`。它回 False（寫檔失敗）時 `streak` 不動，下一輪照規則再讀一次、再試寫。
+     f. 整個呼叫絕不 raise（最外層 `except Exception: logger.exception(...)`）。狀態只在記憶體：程序重啟＝從 0 重來（方向安全）。
+   - `mark_expiry_lock_flat` 成功時的 warning log 文字補上「連續 3 次」字樣（例如「…已連續 3 輪向交易所確認無永續部位、無掛單…」；數字取自常數）。
+3. **確認期間的短暫安靜期**（否則正常情況會在平倉後那一兩輪先發一次使用者要求拿掉的兩則訊息）：
+   - `killswitch.py` 新增 `expiry_lock_quiet(root: Path, *, now_s: float | None = None) -> bool`，回 True 若且唯若下列任一成立；任何例外回 False（＝大聲）：
+     (i) `agent_expiry_lock(root) is not None`（已確認清空，沿用現有函式，**該函式本身不改**）；
+     (ii) 鎖是 `agent_expiry`、`phase == "complete"`、`halt_status(root)["residual_exposure"] is False`（必須恰為 False；True 或 None 都不算）、鎖的 `tripped_at` 能解析成帶時區的時間，
+          且 `0 <= now_s − tripped_at 的 epoch 秒 <= EXPIRY_FLAT_GRACE_S`（`now_s` 預設 `time.time()`；`tripped_at` 在未來＝負值 → 不算）。
+   - `auto_rearm_if_cooled_down` 與 `loop.py` 的 `run_cycle` 已熔斷短路：把現有的 `agent_expiry_lock(root) is not None` 判斷換成 `expiry_lock_quiet(root, ...)`（`auto_rearm_if_cooled_down` 傳它自己的 `now_s`；`run_cycle` 沒有現成時鐘就用預設）。`loop.py` 只准動 import 與這一個判斷式（含註解）。
+   - **`agent_watch` 的接線不變**：`make_agent_watch(... expiry_lock=lambda: agent_expiry_lock(state_root))`——三則上限與「已向交易所確認…」文字**只**在標記檔寫入（連續三次確認）後生效；安靜期內發的 `agent_unauthorized` 仍是「既有部位無人管理」、不設上限。
+   - 已知並接受：鎖檔沒有殘留旗標、但帳戶其實沒清空時，每 15 分鐘的兩則訊息會晚最多 300 秒才開始（平倉當下的 `trip` 總結訊息已照常發出）。
+4. 告警文字、`trip()` 本體與動作順序、`rearm_after_agent_renewal`、`halt_status` 的回傳形狀、`orders.py`／`positions.py`／`sizing.py`／`scale_latch.py`、`get_positions`／`get_open_orders` 一律不動。沒有新增任何交易所寫入。
+
+**補測試／調整測試**（`u8_` 測試、`tests/test_hyperliquid_account_is_flat.py` 與 `tests/test_agent_expiry_flatten.py` 的 world 可依 R28 調整，回報逐條列出；非 `u8_` 的既有測試只准因「確認改成跨三輪」造成的讀取次數／輪數變化做最小調整（R26 通則），其他原因變紅就停下來回報）：
+- (ak) 真的 `HyperliquidAdapter`＋假 `_info`：呼叫順序是先 `frontend_open_orders` 後 `user_state`；假 `_info` 模擬「第一個被呼叫的讀取之後、第二個之前，唯一一張掛單成交變成部位」→ `account_is_flat` 回 False（把 `probes-t11r4/p1_read_order_race.py race` 的情境收成測試）；
+  掛單非空＋帳戶狀態格式不對 → raise；帳戶有部位＋掛單格式不對 → raise。
+- (al) 確認器單元測試（假 adapter＋可控單調時鐘）：1 次、2 次清空 → 無標記；連續 3 次（各隔 ≥30 秒）→ 第 3 次寫標記；「清空、清空、非清空、清空、清空」→ 無標記，再一次清空才寫；例外同樣歸零；
+  `tripped_at` 換了歸零；30 秒內的第二次呼叫不讀交易所也不改變次數；不 pending 時零讀取且次數歸零；標記寫入後零讀取；寫檔失敗下一輪重試；回傳非 bool 的 truthy 值歸零；任何情況不 raise；每次呼叫最多讀一次。
+- (am) 端到端（經 `rc.main` 的 world）：正常平倉 → 第 1、2 輪無標記、`agent_expiry_lock` 為 None，但**沒有** `tripped`／`rearm_blocked:agent_expiry` 通知（安靜期）；第 3 輪寫標記；之後靜音、三則上限、文字含「已向交易所確認」。
+  第四輪 C1 情境（撤單失敗的掛單在某一輪兩次讀取之間成交）→ 永遠不寫標記；過了 300 秒後 `tripped`／`rearm_blocked:agent_expiry` 照發；`agent_unauthorized` 不設上限、文字是「無人管理」。
+  world 增加一個**空單**殘留的情境（第四輪觀察 O2：測試替身把空單當清空的變異要被抓到）。
+- (an) `expiry_lock_quiet`：年齡 0／300 → True、301／負值 → False；`residual_exposure` 為 True／None → False；`phase` 非 complete、別種 reason、沒鎖、`tripped_at` 解析不出來、鎖檔壞掉 → False；已有相符標記 → 不論年齡都 True；內部例外 → False。
+- (ao) 安靜期內（無標記）`agent_watch` 發的那一則是「無人管理」版本、不計入上限行為（連發超過 3 天仍照發）。
+- 既有守門測試（其他 reason 的鎖逐字不變、`trip` 不平第二次、不寫入）不得放寬。
+
+**驗收**：
+1. `uv run pytest -q` 全綠（基線 4373 passed, 43 deselected）。前景跑完。
+2. `uv run ruff check src tests scripts` 乾淨。
+3. 重現腳本（介面變了就複製到 `/private/tmp/claude-501/s/080011051729/scratchpad/fix4-work/` 做最小修改並說明改了什麼；時鐘要推到安靜期之後再看通知）：
+   `probes-t11r4/p1_read_order_race.py race` 的等價版輸出翻轉——標記不存在、`run_cycle` 與 `auto_rearm` 有通知、6 天內 `agent_unauthorized` 多於 3 則且不含「已向交易所確認」；
+   `probes-t11r3/p1_malformed_200.py` 的 `malformed`／`empty_body`／`ok` 等價版仍然大聲。
+4. 變異（還原一律寫回原內容，不用 `git checkout`；列出各自轉紅的測試名）：讀取順序改回先部位後掛單；`EXPIRY_FLAT_CONFIRM_READS` 改 1、改 2；非清空不歸零；例外不歸零；`tripped_at` 換了不歸零；拿掉最小間隔；
+   安靜期上界拿掉；安靜期不看 `residual_exposure`；不看 `phase`；接受負年齡；`agent_watch` 接線改用 `expiry_lock_quiet`；`loop.py` 改回只看 `agent_expiry_lock`；`auto_rearm_if_cooled_down` 改回只看 `agent_expiry_lock`。
+5. `git diff main -- src/spark/exchange/hyperliquid.py` 只有新增的 `account_is_flat`（既有方法零改動）；`git diff 10fa085 -- src/spark/copytrade/loop.py` 只有 import 與那一個判斷式；`orders.py`／`positions.py`／`sizing.py`／`scale_latch.py` 相對 main 零改動；`trip()` 本體相對 `10fa085` 零改動。
+
 ## 7. 殘留風險（上線後仍存在，已知並接受或待觀察）
 
 - 客戶簽完到引擎換金鑰之間最多一輪（約 60 秒）寫入會被拒；掛單不受影響（E8），下一輪對帳補上。
@@ -872,6 +928,7 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 - （第二輪觀察）follower 已升級、前端還沒上線的部署窗口內若有帳號觸發 `agent_expiry`，舊前端會顯示「已完成平倉並撤銷」指引卡。部署前「先確認沒有 ≤15 分鐘到期的帳號」可避開。
 
 - **（2026-12-25 第三輪審核帶出，既有問題、本次不處理）** `HyperliquidAdapter.get_positions` 以 `state.get("assetPositions", [])` 解析：交易所回 2xx 但內容不是帳戶狀態時（SDK 對非 JSON 回 `{"error": …}` 而不拋例外）會回空清單。這個方法在**交易路徑**上（讀 follower 與 leader 的部位），假空可能被當成「沒有部位」。實際多常發生未量測。本次只在新增的確認路徑用嚴格解析（R27），沒有動交易路徑；要改需另開 plan 並重新審核。
+- **（2026-12-26 第四輪審核帶出，R28 已知並接受）** 「確認清空」是連續 3 輪（約兩分鐘）向交易所讀到無部位無掛單。交易所的查詢節點若連續落後超過這段時間、且剛好有殘留掛單在這段期間成交，仍可能誤判成清空（推測，未觀測過）。另外，鎖檔沒有殘留旗標但帳戶其實未清空時，每 15 分鐘的兩則訊息最多晚 300 秒才開始（平倉當下的總結訊息照常即時發）。客戶自己在同一個錢包留有現貨掛單時，永遠判為未清空，三則上限不會生效（維持大聲）。
 
 ## 8. 回報格式（每個 task）
 
@@ -911,6 +968,7 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 | 11-fix2 | 完成（R26 改一條既有測試的讀取次數斷言） | `ff56eb0` | 全套 4303 passed, 43 deselected（主線程親跑）／ruff 乾淨／產品 diff 已讀（只新增讀取、無新增寫入）／第二輪三種重現模式皆翻轉（主線程親跑）／主線程親做 12 個變異全被抓到／`loop.py` 本輪零改動 |
 | 11 第三輪審核 | **1 Critical／1 Warning／1 Suggestion**；第二輪 C1 確認已修（reviewer 親跑全套 4303 passed；新做 13 個變異）；新 C1：交易所回格式不對的 2xx 時 `get_positions` 回空清單，被當成已清空；主線程親跑 `p1_malformed_200.py malformed` 重現 → 修正中（Task 11-fix3，裁決 R27：確認路徑改用嚴格解析） | | 報告：`docs/superpowers/research/2026-12-25-agent-expiry-lock-alerts-review-round3.md` |
 | 11-fix3 | 完成 | `10fa085` | 全套 4373 passed, 43 deselected（主線程親跑）／ruff 乾淨／產品 diff 已讀（`hyperliquid.py` 對 main 只增 45 行、0 刪除；`get_positions`／`get_open_orders` 未動）／第三輪三種重現模式（`malformed`／`empty_body`／`ok`）皆不寫標記檔、維持大聲（主線程親跑）／主線程親做 12 個變異：11 個被抓到，1 個存活屬等價變異（「回應不是 dict 時改當成空 dict」——下一道檢查因缺 `assetPositions` 照樣拋錯，行為不變）／`loop.py` 本輪零改動／主網真實回應形狀核對（唯讀公開端點）：兩個 follower 與 leader 皆回「非清空」、未用過的位址回「清空」，欄位假設成立 |
+| 11 第四輪審核 | **1 Critical／0 Warning／0 Suggestion**；前三輪 Critical／Warning 逐條確認已修（reviewer 親跑全套 4373 passed；32 個變異 29 個被抓到、2 個等價、1 個只在測試替身存活）；新 C1：`account_is_flat` 先讀部位後讀掛單，殘留掛單在兩次讀取之間成交會被判成清空；主線程親跑 `p1_read_order_race.py race` 重現、`reordered` 對照組成立 → 修正中（Task 11-fix4，裁決 R28：對調讀取順序＋跨三輪連續確認＋確認期間 300 秒安靜期） | | 報告：`docs/superpowers/research/2026-12-26-agent-expiry-lock-alerts-review-round4.md` |
 
 ### 主線程裁決記錄
 
@@ -956,3 +1014,4 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 - **R25（第二輪審核 C1，2026-12-25；取代 R24 第 3 點）**：同一類錯（把鎖檔內容當成帳戶現況）在兩輪審核各出現一次，改成結構性修法——靜音與三則上限只在引擎親自向交易所讀到「無部位且無掛單」之後才生效（標記檔 `agent_expiry_flat.json`，以鎖的 `tripped_at` 綁定）；讀不到、還有東西、標記寫不進去，一律走改動前的大聲路徑。確認清空之後不再重讀：之後出現的部位是客戶自己手動開的，不是引擎留下的。R24 第 3 點（殘留旗標為真時不設上限）隨之移除：有東西沒清掉時根本不會進入靜音狀態；已確認清空時一律三則後停止，回到使用者 U8 的字面指示。已知限制：確認用的讀取與收尾用的是同一組（同一個 dex 範圍），收尾看不到的桶，確認也看不到。
 - **R26（Task 11-fix2 實作中回報，2026-12-25）**：既有測試 `tests/test_agent_expiry_flatten.py::test_04_already_tripped_never_flattens_twice` 斷言 `get_positions` 只被讀 1 次（收尾快照），與 R25 第 2 點（平倉後再讀一次確認清空）直接矛盾。裁決：(1) 測試 world 的假交易所改成平倉後真的回報無部位（Task 11-fix2 (v) 本來就要求）；(2) 該斷言改為 `== 2`，註解改成「收尾快照 1 次＋確認清空 1 次，確認後不再讀」——它同時成為「確認後不再讀」的證據。(3) 通則：`tests/test_agent_expiry_flatten.py` 內非 `u8_` 的既有測試，若斷言改變**只**因為「`confirm_expiry_lock_flat` 多出來的平倉後讀取次數」或「world 平倉後回報無部位」，可做最小調整，回報逐條列出改前改後；因其他原因變紅的一律停下來回報。「不平第二次」「不寫入」「鎖的內容」等斷言不得放寬。
 - **R27（第三輪審核 C1／W1／S1，2026-12-26）**：「確認清空」要有正面證據——新增唯讀的 `HyperliquidAdapter.account_is_flat`，對原始回應做形狀驗證（必須是含 `assetPositions` 清單與 `marginSummary.accountValue` 的帳戶狀態、掛單必須是清單），缺任何預期欄位就拋例外＝讀不到。判定（多空皆算、任一部位、任一張掛單含觸發單）集中在這一個方法，由真的 adapter＋假回應測試守住。既有 `get_positions`／`get_open_orders` 在交易路徑上，本次一個字不改；它們同樣的寬鬆解析記入 §7 另案。告警文字改為「已向交易所確認無永續部位、無掛單」（不宣稱涵蓋客戶自己的現貨或其他 dex 持倉）。寫下標記時留一行 warning log。第三輪觀察 O1（先大聲數天才確認清空時不會有「已清空」的收尾訊息）接受不改。
+- **R28（第四輪審核 C1，2026-12-26）**：「一次觀察就當成事實」第四次出現，改成結構性條件——(1) `account_is_flat` 先讀掛單、後讀部位（既有掛單確認不存在之後就變不出新部位）；(2) 永久靜音（標記檔）要**連續 3 輪、每次相隔至少 30 秒**都讀到清空才寫，任何一次非清空／讀不到／換了一把鎖就從 0 重來，次數只放記憶體（重啟重來）——單次的時間差、API 節點短暫落後都會在下一輪被推翻；(3) 為了不讓正常情況在確認的那兩分鐘先冒出使用者要求拿掉的兩則每 15 分鐘訊息，鎖檔無殘留旗標的 `agent_expiry` 完成鎖在觸發後 300 秒內先不發那兩則（`expiry_lock_quiet`）；三則上限與「已向交易所確認」文字仍只在標記寫入後生效。已知並接受：無殘留旗標但實際未清空時，那兩則訊息最多晚 300 秒才開始（`trip` 總結訊息照常即時發）；API 節點若連續落後超過約兩分鐘，三次讀取仍可能全部過期（記入 §7）。第四輪觀察 O1（客戶自己留有現貨掛單時永遠判為未清空＝永遠大聲）接受不改，只修 docstring；O2 補一個空單殘留的 world 情境；O3 不變；O4 的舊 probe 作廢。
