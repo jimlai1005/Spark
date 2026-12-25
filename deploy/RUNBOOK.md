@@ -3482,7 +3482,7 @@ failed unit > 0、取樣器 20 分沒新資料。去重：首次即發、持續�
 |---|---|---|---|
 | 到期前 14／7／3／1 天 | warn | `agent_expiring_<T>` | 剩餘 ≤ T 天時各一次；引擎在剩 2 天時才啟動只發「3 天」那則，不補發 14、7。文字含錢包地址、到期時刻（UTC）、剩餘天數、「到期前 15 分鐘會自動平倉並停止跟單」。續簽成功（到期日改變）後門檻重新計。發送失敗不記為已發，下次查核重送 |
 | 到期前 15 分鐘（觸發平倉前） | critical | `agent_expiry_flatten` | 預告自動撤單＋全平＋停止跟單，見下方第 8 節 |
-| 授權不在鏈上（已到期或被取代） | critical | `agent_unauthorized` | 第一次發現立即發，之後**每 86,400 秒重發**；文字含使用中的代理位址 |
+| 授權不在鏈上（已到期或被取代） | critical | `agent_unauthorized` | 第一次發現立即發，之後**每 86,400 秒重發**；文字含使用中的代理位址。**到期前已自動平倉、且引擎已向交易所確認帳戶清空時，最多發 3 則**（到期當下、+24h、+48h；文字改為「到期前已自動平倉並停止跟單（已向交易所確認無永續部位、無掛單）…重新授權後會自動恢復，不需人工處理」並標「第 n／3 則」），之後不再發；其餘情況不設上限、文字是「既有部位無人管理」（U8，2026-12-26 部署，細節見本節第 8 點） |
 | 換用新金鑰成功 | info | `agent_rebound` | 預備或正式檔在鏈上，引擎已換簽章者 |
 | 換用新金鑰失敗 | critical | `agent_rebind_failed` | 引擎仍用舊金鑰，寫入會被拒；看 journal，必要時見第 5 節 |
 | 鏈上讀不到連續 6 次 | warn | `agent_check_unknown` | 只發一次；仍沿用上次已知狀態，**不**判成未授權。檢查 HL info API 連線 |
@@ -3535,7 +3535,7 @@ sudo jq '{agent, killswitch_tripped, halt: .risk.halt, last_cycle}' \
 客戶看到的 `/api/me/dashboard` → `status.agent`：`{known, authorized, valid_until, days_left, renewable}`。
 
 **(d) 引擎的告警去重狀態檔**：`/opt/filet/state/<account_id>/var/copytrade/agent_alerts.json`
-（`{"valid_until_ms", "sent": [已發的天數門檻], "unauthorized_alerted_at_s", "unknown_streak"}`）。
+（`{"valid_until_ms", "sent": [已發的天數門檻], "unauthorized_alerted_at_s", "unauthorized_alert_count", "unknown_streak"}`；`unauthorized_alert_count`＝本次未授權期間已送達幾則，授權回來就歸零；2026-12-26 部署前寫的檔沒有這個鍵，讀取時當 0）。
 讀不到或格式壞時引擎當作全新狀態，最壞結果是重發一次告警，**不會**影響跟單。
 
 ```bash
@@ -3702,16 +3702,45 @@ sudo jq '{reason, tripped_at, phase}' /opt/filet/state/<account_id>/var/copytrad
 （依 leader 現況重新建倉，需要承擔重新進場的成本）。其他 reason 的鎖（回撤、成本熔斷、leader 撤銷、owner_close、營運緊急停機）一律不動。不清任何高水位。
 鎖的 `phase` 若停在 `flatten_in_progress`（收尾中途崩潰）屬於既有情況，見 §5.5.4 末段。
 
-**鎖定期間 Telegram 會看到的兩則既有訊息（對 `agent_expiry` 不適用，忽略）**：`agent_expiry` 鎖存在的每一輪，引擎既有的熔斷路徑仍會發——
+**鎖定期間 Telegram 會看到什麼（U8，2026-12-26 部署起）**——分兩種情況，差別在引擎有沒有**親自向交易所確認帳戶已清空**：
 
-- (a) warn（`killswitch.py` 的 `auto_rearm_if_cooled_down`，`dedup_key` 為 `rearm_blocked:agent_expiry`）：
-  「維持鎖定：觸發原因為 `agent_expiry`，不屬於可自動恢復的風險事件（leader 撤銷、營運端緊急停機等只能人工處理）」；
-- (b) critical（`loop.py` 的 `run_cycle` 已熔斷短路，`dedup_key` 為 `tripped`）：
-  「kill switch 已 tripped（…/var/copytrade/killswitch.tripped），本輪跳過所有交易動作；re-arm＝人工刪除該檔」。
+**(一) 已確認清空（正常情況）**。自動平倉寫完鎖（`phase` ＝ `complete`）之後，引擎每輪用一個只讀、嚴格檢查回應格式的讀取
+（`HyperliquidAdapter.account_is_flat`，先讀掛單、後讀部位）問交易所「這個帳戶還有沒有永續部位、有沒有掛單」。
+**連續 3 輪（每次相隔至少 30 秒，約兩分鐘）都讀到兩者皆無**才寫一個標記檔；中間任何一次讀到東西、讀不到、或引擎重啟，就從 0 重數：
 
-這兩句講的是一般熔斷的恢復方式，**對 `agent_expiry` 不適用**：正確的恢復方式是客戶續簽，引擎會自動解鎖（上方「解鎖條件」）。
-**不要照訊息去刪鎖檔**：視窗內刪了，下一輪會再平倉一次；到期後刪了，引擎的單也只會被交易所拒絕。
-這兩則訊息的文字**本次刻意不改**（plan §4：不動 `loop.py`／既有熔斷路徑；要改文字需使用者同意動核心迴圈）。
+```bash
+sudo cat /opt/filet/state/<account_id>/var/copytrade/agent_expiry_flat.json   # {"tripped_at": "<與鎖檔相同>", ...}
+sudo journalctl -u 'filet-follower@<account_id>' --since '-1h' | grep '到期鎖清空標記已寫入'
+```
+
+標記檔寫入後就不再重讀交易所，Telegram 只會有：
+
+1. 到期前 15 分鐘：`agent_expiry_flatten` 預告一則＋`trip` 的總結一則（撤單／平倉結果；結尾寫「錢包主人重新授權後自動解除，請勿手動刪檔」）。
+   鎖檔沒有殘留旗標時，平倉後的 300 秒內（確認進行中）不發每 15 分鐘的那兩則。
+2. 到期當下、+24 小時、+48 小時：`agent_unauthorized` 各一則，共**最多三則**，文字是
+   「代理授權已到期：錢包 …。到期前已自動平倉並停止跟單（已向交易所確認無永續部位、無掛單）；錢包主人到儀表板按重新授權後會自動恢復，不需人工處理（請勿手動刪除鎖定檔）。（第 n／3 則，每天一則）」。
+3. 第三則之後**不再有任何提醒**，直到錢包主人續簽（解鎖時發一則 info）。這段期間要知道哪些帳號還鎖著，看 §4(b) 的心跳
+   （`killswitch_tripped`、`risk.halt.reason == "agent_expiry"`）或營運面板，不是看 Telegram。
+
+**(二) 還沒確認清空（需要人看）**。只要下列任一成立，標記檔就不會寫，平倉 300 秒後（鎖檔有殘留旗標則立即）Telegram 維持**改動前的大聲行為**——每 15 分鐘兩則
+（warn `rearm_blocked:agent_expiry`「維持鎖定…」＋critical `tripped`「kill switch 已 tripped…」）、`agent_unauthorized` 每天一則**不設上限**且文字是「既有部位無人管理」：
+
+- 交易所還看得到部位或掛單（撤單失敗、平倉單只成交一部分、平倉後又有成交）；**客戶自己在同一個錢包留的現貨掛單也算**（這類客戶會一直是 (二)）；
+- 交易所讀不到，或回應格式不對（`account_is_flat` 一律拋錯、視為沒讀到；日誌有 warning）；
+- 鎖檔的 `phase` 停在 `flatten_in_progress`（收尾中途崩潰）；
+- 標記檔寫不進去（磁碟／權限；日誌有「到期鎖清空標記寫入失敗」）；
+- 根本沒有 `agent_expiry` 鎖（`COPY_AGENT_EXPIRY_FLATTEN=false`、引擎在最後 15 分鐘沒在跑、或授權被客戶在別處取代）。
+
+確認進度（已連續幾輪讀到清空）只放在引擎記憶體，查不到、重啟歸零；日誌只在「讀取失敗／格式不對」與「標記寫入」時有 warning，讀到「還有東西」時不寫日誌。
+所以「為什麼一直沒確認」要直接去看交易所。
+
+看到 (二) 的訊息 = **去交易所確認這個帳戶真的沒有部位與掛單**；有的話需要錢包主人自己處理（授權已到期，引擎下不了單）。
+帳戶後來變清空（例如主人手動平掉），連續 3 輪讀到之後就會寫標記檔、轉成 (一)。標記檔綁定鎖檔的 `tripped_at`：續簽解鎖後再次到期會產生新的鎖，舊標記自動失效、重新確認。
+
+**不要手動刪鎖檔，也不要手動建或改標記檔**：視窗內刪鎖，下一輪會再平倉一次；到期後刪鎖，引擎的單也只會被交易所拒絕；手動建標記檔等於跳過「向交易所確認」這一步。正確的恢復方式只有續簽（上方「解鎖條件」）。
+
+其他原因的鎖（回撤、成本熔斷、leader 撤銷、owner_close、營運緊急停機、鎖檔內容讀不到）的訊息逐字不變。
+2026-12-24 部署到本次部署之間的版本，`agent_expiry` 鎖不分情況一律走 (二) 的每 15 分鐘兩則（當時文字寫「只能人工處理」「re-arm＝人工刪除該檔」，對這種鎖不適用）。
 
 **關閉開關 `COPY_AGENT_EXPIRY_FLATTEN=false`**（每帳號，寫在 `/etc/filet/followers/<account_id>.env`，**不熱載入，改完要重啟該 follower**）：
 
