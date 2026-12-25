@@ -755,6 +755,58 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
    該腳本若因為產品碼改動而套不上某個變異，改成手動做等價變異並說明。
 5. `git diff main -- src/spark/copytrade/loop.py scripts/run_copytrade.py` 與 `747262a` 當時相同（這兩檔本輪零改動）；`orders.py`／`positions.py`／`sizing.py`／`scale_latch.py` 相對 main 零改動。
 
+### Task 11-fix2（@inline）：第二輪審核 C1——靜音必須建立在交易所讀到的事實上（報告 `docs/superpowers/research/2026-12-25-agent-expiry-lock-alerts-review-round2.md`）
+
+**第二輪 C1（主線程已重現 `probes-t11r2/p1_cancel_fail.py cancel_false`／`partial_fill`）**：鎖檔 `phase == "complete"` 且沒有殘留旗標，不代表帳戶真的沒部位——
+單張撤單失敗（`trip` 只發 critical、不寫旗標）、IOC 平倉只成交一部分（仍記為平倉成功）、部位快照之後才成交的掛單（產生的新部位沒被平）三種情況，鎖檔都長得像「乾淨完成」，
+於是全部靜音、三則「不需人工處理」後沉默，而部位或掛單還在、授權失效後無人管理。
+
+**這是第一輪 C1 的同一類錯第二次出現**（把「鎖檔怎麼寫」當成「帳戶現在是什麼」）。不再逐點補旗標，改成結構性修法。
+
+**裁決 R25（實作不得更動；取代 R24 第 3 點）**——鎖檔是「我們做過什麼」的記錄，不是帳戶現況；**靜音與三則上限只在引擎親自向交易所讀到「無部位且無掛單」之後才生效**：
+
+1. `src/spark/copytrade/killswitch.py`
+   - 新常數 `EXPIRY_FLAT_MARK_RELPATH = Path("var/copytrade/agent_expiry_flat.json")`（「已確認帳戶清空」標記檔；內容 `{"tripped_at": <該鎖的 tripped_at 原字串>, "confirmed_at": <ISO UTC>}`）。
+   - 新函式 `expiry_flat_check_pending(root: Path) -> bool`：鎖存在、`reason == REASON_AGENT_EXPIRY`、`phase == "complete"`、且**沒有**與該鎖 `tripped_at` 相符的標記檔 → True；其餘（沒鎖、別種鎖、未完成、鎖檔讀不到、已有相符標記）→ False。絕不 raise。
+   - 新函式 `mark_expiry_lock_flat(root: Path) -> bool`：只在 `expiry_flat_check_pending(root)` 為真時寫標記檔（原子寫：tmp＋`os.replace`），成功回 True；非 pending 或寫檔失敗（OSError）回 False＋`logger.warning`，絕不 raise。**不改寫鎖檔本身。**
+   - `agent_expiry_lock(root)`：條件再加一條——**標記檔存在且其 `tripped_at` 等於鎖檔的 `tripped_at`** 才回 dict。標記檔讀不到／不是 dict／`tripped_at` 不符（上一把鎖留下的舊標記）→ None。
+     其餘既有條件（reason、`phase == "complete"`）不變。`halt_status` 回傳形狀不變。
+   - `rearm_after_agent_renewal`、`trip`、`auto_rearm_if_cooled_down`、`manual_rearm` 不需要再改（舊標記靠 `tripped_at` 不符自然失效，不必刪）。
+2. `scripts/run_copytrade.py`
+   - 新函式 `confirm_expiry_lock_flat(adapter, ex, state_root: Path) -> None`（絕不 raise）：
+     `expiry_flat_check_pending(state_root)` 為假 → 直接 return（**不做任何交易所讀取**）；
+     為真 → 讀部位與掛單，**用與收尾相同的兩個讀取**（`adapter.get_positions(ex.my_address)`——`make_revocation_wind_down` 取快照用的那一個；掛單用 `killswitch.trip` 內取掛單的同一個呼叫），不另找端點；
+     任一讀取拋例外 → `logger.warning` 後 return（**讀不到 ≠ 沒部位**）；有任何數量不為 0 的部位、或有任何掛單 → return（不寫標記）；兩者皆空 → `mark_expiry_lock_flat(state_root)`。
+   - 呼叫點：`cycle()` 內**開頭那次** `handle_agent_expiry(...)` 之後緊接著呼叫一次（同一個 `if agent_watch is not None:` 區塊內）。`finally` 裡那次 `handle_agent_expiry` 之後**不**呼叫（下一輪開頭會做）。
+   - `pending` 期間每輪都會再讀一次，直到確認清空為止（例如客戶自己把殘留平掉之後）；確認之後不再讀——之後客戶自己手動開的倉不會把訊息再吵起來（那不是引擎留下的）。
+3. `src/spark/copytrade/agent_watch.py`：**拿掉 R24 第 3 點的殘留暴險特例**——`lock is not None` 就套三則上限、文字帶「（第 n／3 則，每天一則）」、不再有「⚠️ 自動平倉時有殘留暴險」那句
+   （有東西沒清掉的情況現在根本拿不到 `lock`，走的是「既有部位無人管理」不設上限那條）。
+   「已自動平倉」那則的文字改為：
+   `f"代理授權已到期：錢包 {self._user}，使用中的代理 {view.address}。到期前已自動平倉並停止跟單（已確認帳戶無部位、無掛單）；"`
+   `"錢包主人到儀表板按重新授權後會自動恢復，不需人工處理（請勿手動刪除鎖定檔）。"` ＋ `f"（第 {n}／{EXPIRY_LOCK_ALERT_MAX} 則，每天一則）"`。
+4. `src/spark/copytrade/loop.py`：零改動。
+
+**結果**：正常情況（平倉乾淨）→ 同一輪就確認清空 → 靜音、三則、之後不再出現（U8）。任何「還有部位或掛單」「交易所讀不到」「標記寫不進去」→ 拿不到 `lock` → 全部走改動前的路徑
+（每 15 分鐘 `tripped` critical、`rearm_blocked` warn、每天一則不設上限的「既有部位無人管理」）。
+
+**補測試／調整測試**（`u8_o`、`u8_r*` 等因 R25 而必須改寫或刪除的 `u8_` 測試可以動，回報列出；非 `u8_` 的既有測試不得改，改不過就停下來回報）：
+- (v) 真實流程（經 `rc.main` 建出的 world）：平倉乾淨 → 同一輪寫出標記檔 → 之後靜音、到期後三則（文字含「已確認帳戶無部位、無掛單」「第 n／3 則」）、第 4、5 天不發。測試 world 的假交易所必須在平倉後真的回報無部位（若現有 world 不會更新部位，調整 world 而不是在測試裡手寫標記檔）。
+- (w) 單張撤單失敗（回 False 與拋例外各一）、(x) IOC 只成交一部分、(y) 快照之後才出現的部位：都**不寫標記**；`run_cycle` 每輪發 `tripped` critical、`auto_rearm` 發 `rearm_blocked:agent_expiry` warn、到期後 `agent_unauthorized` 第 4、5 天照發且文字是「既有部位無人管理」。
+- (z) 讀取拋例外（部位、掛單各一）→ 不寫標記、`cycle()` 不 raise；之後某輪讀到清空 → 寫標記 → 從那一輪起靜音。
+- (aa) 上一把鎖留下的舊標記（`tripped_at` 不同）→ `agent_expiry_lock` 回 None、`expiry_flat_check_pending` 為 True；重新確認後才靜音。標記檔內容壞掉／不是 dict 同上。
+- (ab) 標記檔寫入失敗（OSError）→ `mark_expiry_lock_flat` 回 False、不 raise、維持大聲。
+- (ac) 沒有鎖、別種鎖（`drawdown`、`leader_revoked`、未完成的 `agent_expiry`）：`confirm_expiry_lock_flat` **零次**交易所讀取（用計數器斷言）、不寫標記。
+- (ad) 已確認清空之後帳戶又出現部位（客戶手動開倉）→ 維持靜音、不再讀（計數器斷言）。
+- (ae) `agent_watch`：`lock` 的 `residual_exposure` 為真也照樣三則上限、帶「第 n／3 則」。
+
+**驗收**：
+1. `uv run pytest -q` 全綠（基線 4265 passed, 43 deselected）。前景跑完。
+2. `uv run ruff check src tests scripts` 乾淨。
+3. `uv run python /private/tmp/claude-501/s/080011051729/scratchpad/probes-t11r2/p1_cancel_fail.py <cancel_false|cancel_raise|partial_fill>` 三種模式的輸出都翻轉（`run_cycle` 與 `auto_rearm` 有通知、`agent_unauthorized` 6 天內多於 3 則、第 1 則不含「不需人工處理」）。腳本若因介面變動跑不起來，複製一份只做最小修改並說明。
+4. 變異（改產品碼→跑相關測試→**把原內容寫回**，不要用 `git checkout`）：至少做 (i) `agent_expiry_lock` 不看標記、(ii) 標記不比對 `tripped_at`、(iii) `confirm_expiry_lock_flat` 有部位也寫標記、(iv) 有掛單也寫標記、(v) 讀取例外當成清空、(vi) 非 pending 也讀交易所、(vii) `finally` 那次之後也呼叫（應由 (ad)／讀取計數抓到或說明為等價）；列出各自轉紅的測試名。
+5. `git diff 5356af9 -- src/spark/copytrade/loop.py` 為空；`orders.py`／`positions.py`／`sizing.py`／`scale_latch.py` 相對 main 零改動；`killswitch.trip` 函式本體零改動（`git diff 5356af9 -- src/spark/copytrade/killswitch.py` 不得碰到 `trip`）。
+6. 回報 `get_open_orders`（`trip` 用的那一個）是否涵蓋觸發單（止盈／止損／條件單）——只需讀程式碼回答並附 `檔案:行號`，不要為此改程式。
+
 ## 7. 殘留風險（上線後仍存在，已知並接受或待觀察）
 
 - 客戶簽完到引擎換金鑰之間最多一輪（約 60 秒）寫入會被拒；掛單不受影響（E8），下一輪對帳補上。
@@ -812,6 +864,8 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 | 部署 | 完成（2026-12-24 13:37–13:45 UTC，`DEPLOYED_VERSION`＝`daa9f74`） | `daa9f74`（main＝origin/main） | 主線程親跑：部署前三查＋`diff -rq`（執行期差異全在預期清單）／有倉位下的倍率偏離評估（+1.6%、−6.0%，皆 <8%）／keysvc→API→逐顆 follower（各看三輪，皆 `no_action`、倉位與掛單不變、心跳 `agent` 與鏈上一致）→前端 `web_build_swap.sh` 結束碼 0／`filet_regression_check --http --ssh` 67/67／未驗證：真實錢包擴充套件與主網實際續簽。完整記錄：RUNBOOK 附錄 B |
 | 11 | 完成（含主線程裁決 R23 改一條既有測試的鍵集合） | `747262a` | 全套 4230 passed, 43 deselected（主線程親跑）／ruff 乾淨／產品 diff 已讀／`orders.py` 等四檔零改動／主線程親做 16 個變異全被抓到 |
 | 11 第一輪審核 | **1 Critical／3 Warning／2 Suggestion**（reviewer 親跑全套 4230 passed；做 13 個變異存活 9 個）；主線程親跑 `repro_f1.py`，C1 重現（鎖檔停在 `flatten_in_progress` 時三則「已自動平倉」後沉默）→ 修正中（Task 11-fix1，裁決 R24） | | 報告：`docs/superpowers/research/2026-12-25-agent-expiry-lock-alerts-review-round1.md` |
+| 11-fix1 | 完成 | `5356af9` | 全套 4265 passed, 43 deselected（主線程親跑）／ruff 乾淨／產品 diff 已讀／`repro_f1_after.py` 輸出翻轉（主線程親跑）／`loop.py`、`run_copytrade.py` 本輪零改動 |
+| 11 第二輪審核 | **1 Critical／0 Warning／1 Suggestion**；第一輪 C1、W1–W3、S1、S2 逐條確認已修（reviewer 親跑全套 4265 passed；23 個變異 20 個被抓到）；新 C1：鎖檔 complete 且無殘留旗標不代表帳戶清空（撤單失敗／部分成交／成交競態）；主線程親跑 `p1_cancel_fail.py` 兩種模式皆重現 → 修正中（Task 11-fix2，裁決 R25：改以交易所讀取為準） | | 報告：`docs/superpowers/research/2026-12-25-agent-expiry-lock-alerts-review-round2.md` |
 
 ### 主線程裁決記錄
 
@@ -854,3 +908,4 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 - **R22（U8，2026-12-25）**：「合成一則」的載體選既有的 `agent_unauthorized` 告警（本來就是到期當下發、每 24 小時重發），到期鎖定期間把既有熔斷路徑的兩則重複訊息靜音，而不是另外新增第三種訊息與第二套節奏。三則上限只在 `agent_expiry` 鎖存在時生效；沒有鎖而授權不在鏈上代表部位可能真的無人管理，維持不設上限的每日重發（這不是使用者這次要改的訊息，且屬於「關鍵動作失敗要大聲」那一類）。`trip` 總結與 `manual_rearm` 拒絕訊息裡同樣的錯誤指引一併改字，動作順序與清單不動。讀不到鎖內容時一律走原本的一般訊息。
 - **R23（Task 11 驗收，2026-12-25）**：既有測試 `test_corrupt_state_file_treated_as_fresh` 斷言狀態檔鍵集合恰為四個舊鍵；Task 11 新增 `unauthorized_alert_count` 後必然不符。裁決：鍵集合補上新鍵（只改那一行），其餘斷言不動。
 - **R24（第一輪審核 C1 與觀察 O1，2026-12-25）**：靜音與三則上限只適用於「確定已平倉完成」的到期鎖。(1) `agent_expiry_lock` 加判 `phase == "complete"`，未完成／讀不到一律回 None＝全部走改動前的大聲路徑；(2) `auto_rearm_if_cooled_down` 的靜音改用同一個述詞；(3) 平倉完成但有殘留暴險時，`agent_unauthorized` 仍每天一則、**不設三則上限**、不帶「第 n／3 則」結尾。第 (3) 點比使用者的字面指示（「只出現三天」）窄：主線程的判斷是那句話針對的是已平倉、只等續簽的正常鎖定期；部位沒平乾淨而授權已失效屬於無人管理的暴險，持續提醒。**此點為主線程判斷，交付時向使用者明說，使用者可要求改回一律三則。**
+- **R25（第二輪審核 C1，2026-12-25；取代 R24 第 3 點）**：同一類錯（把鎖檔內容當成帳戶現況）在兩輪審核各出現一次，改成結構性修法——靜音與三則上限只在引擎親自向交易所讀到「無部位且無掛單」之後才生效（標記檔 `agent_expiry_flat.json`，以鎖的 `tripped_at` 綁定）；讀不到、還有東西、標記寫不進去，一律走改動前的大聲路徑。確認清空之後不再重讀：之後出現的部位是客戶自己手動開的，不是引擎留下的。R24 第 3 點（殘留旗標為真時不設上限）隨之移除：有東西沒清掉時根本不會進入靜音狀態；已確認清空時一律三則後停止，回到使用者 U8 的字面指示。已知限制：確認用的讀取與收尾用的是同一組（同一個 dex 範圍），收尾看不到的桶，確認也看不到。
