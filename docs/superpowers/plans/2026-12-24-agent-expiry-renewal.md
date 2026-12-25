@@ -720,6 +720,41 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 
 **文件（主線程自己做，builder 不動）**：RUNBOOK §5.8m 第 3、4(d)、8 節與附錄 B；本檔 §9。
 
+### Task 11-fix1（@inline）：第一輪審核 C1、W1–W3、S1（報告 `docs/superpowers/research/2026-12-25-agent-expiry-lock-alerts-review-round1.md`）
+
+**C1（主線程已重現）**：`agent_expiry_lock` 只看 `reason`、不看鎖檔的 `phase`。到期前自動平倉做到一半進程被終止（重啟、OOM、崩潰）→ 鎖檔停在
+`phase == "flatten_in_progress"`、沒有失敗清單 → 被當成「已平倉、無殘留」：既有的大聲訊息全被靜音、平倉不會重試，到期後發三則「已自動平倉…不需人工處理」然後永久沉默，而部位其實還在。
+
+**裁決 R24（實作不得更動）**——靜音與三則上限只適用於「確定已平倉完成」的到期鎖：
+
+1. `killswitch.agent_expiry_lock(root)`：除了 `reason == REASON_AGENT_EXPIRY`，**還要鎖檔的 `phase == "complete"`** 才回 dict；`phase` 是別的值、缺這個鍵、
+   或鎖檔讀不到／不是 dict → 回 `None`（沿用同檔 `owner_close_terminal` 的 fail-closed 先例；`phase` 另外讀一次鎖檔 JSON 即可，**不要**改 `halt_status` 的回傳形狀——它會進心跳）。
+   回 `None` 的後果＝全部走改動前的路徑：`loop` 每 15 分鐘的 critical、`agent_unauthorized` 每天一則不設上限、文字是「既有部位無人管理」。這正是這種狀態該有的音量。
+2. `killswitch.auto_rearm_if_cooled_down` 的靜音條件改成 **`agent_expiry_lock(root) is not None`**（不再只比對 `reason`）：`agent_expiry` 但 `phase` 未完成時，照舊發原本那則 warn。
+   `manual_rearm` 的換字、`trip` 總結的換字仍只看 `reason`（它們是一次性的文字，不是靜音）。
+3. `agent_watch._on_unauthorized`：**有殘留暴險時不設上限**——上限條件改為
+   `lock is not None and not lock.get("residual_exposure") and st.unauthorized_alert_count >= EXPIRY_LOCK_ALERT_MAX`。
+   文字：`lock is not None` 時仍用「代理授權已到期…」那一則；`residual_exposure` 為真時帶「⚠️ 自動平倉時有殘留暴險…」那句、**不帶**「（第 n／3 則，每天一則）」結尾
+   （它不會在三則後停）；無殘留時照舊帶結尾。理由：殘留暴險＝部位沒平乾淨、到期後無人管理，屬於「關鍵動作失敗要大聲」；使用者的「三天就好」針對的是已平倉、只等續簽的正常鎖定期。
+4. `loop.py`、`scripts/run_copytrade.py` 不需要再改（它們只呼叫 `agent_expiry_lock`）。
+
+**補測試**：
+- (q) `agent_expiry` 鎖但 `phase == "flatten_in_progress"`（用 `trip` 中途例外或直接寫鎖檔造出來）：`agent_expiry_lock` 回 None；`run_cycle` 發原本的 `tripped` critical；
+  `auto_rearm_if_cooled_down` 發原本的 `rearm_blocked:agent_expiry` warn；經真實接線的 `AgentWatch` 在未授權時發的是「既有部位無人管理」且第 4、5 天照發。鎖檔缺 `phase` 鍵同上。
+- (r) 殘留暴險（`phase == "complete"`、`failures` 非空）：第 1–5 天每天一則都發、每則含「殘留暴險」、不含「第」「／3 則」；`loop` 與 `auto_rearm` 仍靜音。
+- (s)＝W1／W3：對 `leader_revoked`、`cost_breach`、`total_drawdown`、`drawdown`、空字串 reason、未完成的 `owner_close`（`phase != "complete"`）、reason 非字串、鎖檔內容壞掉
+  逐一參數化：`run_cycle` 仍發 `dedup_key == "tripped"` 的 critical；`auto_rearm_if_cooled_down` 的通知與改動前逐字相同（可恢復的原因在冷靜期內不發、不可恢復的發原 warn）；`agent_expiry_lock` 回 None。
+- (t)＝W2：經真實接線（`make_agent_watch`）且狀態根是**別種鎖**（例如 `leader_revoked`、`drawdown`）＋鏈上未授權：告警文字是「既有部位無人管理」，第 4、5 天照發（不套三則上限）。
+- (u)＝S1：授權回來但 `valid_until_ms` 與先前相同時計數也歸零（同位址到期後原位址重簽的情境不一定改變到期時刻以外的任何東西——直接用同一個 `valid_until_ms` 造）。
+
+**驗收**：
+1. `uv run pytest -q` 全綠（基線 4230 passed, 43 deselected；只會增加）。
+2. `uv run ruff check src tests scripts` 乾淨。
+3. `uv run python /private/tmp/claude-501/s/080011051729/scratchpad/repro_f1.py` 的輸出翻轉：`run_cycle` 與 `auto_rearm` 都有通知、`agent_unauthorized` 6 天內 >3 則、第 1 則不含「已自動平倉」。
+4. 審核報告的存活變異 M1、M2、M3、M11、M11b、M40、M41、M44（`uv run python /private/tmp/claude-501/s/080011051729/scratchpad/mutate.py <id>`）現在都被抓到；逐一列出轉紅的測試名。
+   該腳本若因為產品碼改動而套不上某個變異，改成手動做等價變異並說明。
+5. `git diff main -- src/spark/copytrade/loop.py scripts/run_copytrade.py` 與 `747262a` 當時相同（這兩檔本輪零改動）；`orders.py`／`positions.py`／`sizing.py`／`scale_latch.py` 相對 main 零改動。
+
 ## 7. 殘留風險（上線後仍存在，已知並接受或待觀察）
 
 - 客戶簽完到引擎換金鑰之間最多一輪（約 60 秒）寫入會被拒；掛單不受影響（E8），下一輪對帳補上。
@@ -775,7 +810,8 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 | 10 第五輪 | **0 Critical／0 Warning／1 Suggestion**（範圍 `a2e185d..74eac63`；第四輪 W-1、S-1、S-2、S-3 確認已修；reviewer 用真 wagmi＋假錢包實跑 13 支探針、做 32 個變異存活 4 個＝3 等價＋1 個實務上走不到的測試缺口）；主線程親跑 `probes5/run_probe5.sh`，S-1（R11）重現 | | 報告：`docs/superpowers/research/2026-12-24-agent-expiry-review-round5.md` |
 | 10-fix6 | 完成（主線程自行小修一行，未再送審） | 見 git log（fix） | 第五輪 S-1：`login.error` 的提示只在仍需重新連接（`needReconnect`）時顯示——拿掉修正新測試 (i2) 失敗；`probes5` R11 重跑：錢包從別的路徑連上後提示消失、續簽完成後只剩「已更新授權」／`npm test` 86 檔 965 passed／typecheck 無錯。第五輪觀察 2 記入 §7 |
 | 部署 | 完成（2026-12-24 13:37–13:45 UTC，`DEPLOYED_VERSION`＝`daa9f74`） | `daa9f74`（main＝origin/main） | 主線程親跑：部署前三查＋`diff -rq`（執行期差異全在預期清單）／有倉位下的倍率偏離評估（+1.6%、−6.0%，皆 <8%）／keysvc→API→逐顆 follower（各看三輪，皆 `no_action`、倉位與掛單不變、心跳 `agent` 與鏈上一致）→前端 `web_build_swap.sh` 結束碼 0／`filet_regression_check --http --ssh` 67/67／未驗證：真實錢包擴充套件與主網實際續簽。完整記錄：RUNBOOK 附錄 B |
-| 11 | 派工中（U8：到期鎖定期間的 TG 訊息合成一則、每天一次、最多三則；分支 `fix/agent-expiry-lock-alerts`） | | |
+| 11 | 完成（含主線程裁決 R23 改一條既有測試的鍵集合） | `747262a` | 全套 4230 passed, 43 deselected（主線程親跑）／ruff 乾淨／產品 diff 已讀／`orders.py` 等四檔零改動／主線程親做 16 個變異全被抓到 |
+| 11 第一輪審核 | **1 Critical／3 Warning／2 Suggestion**（reviewer 親跑全套 4230 passed；做 13 個變異存活 9 個）；主線程親跑 `repro_f1.py`，C1 重現（鎖檔停在 `flatten_in_progress` 時三則「已自動平倉」後沉默）→ 修正中（Task 11-fix1，裁決 R24） | | 報告：`docs/superpowers/research/2026-12-25-agent-expiry-lock-alerts-review-round1.md` |
 
 ### 主線程裁決記錄
 
@@ -816,3 +852,5 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 - **R20（主線程版面檢查發現，2026-12-24）**：登入有效但瀏覽器錢包未連接時，「重新授權」按鈕原本只是反灰、沒有說明。裁決：`status === "disconnected"` 時按鈕改為「重新連接錢包」（沿用 onboarding `ReconnectGate` 的 `useWalletLogin({ connectOnly: true })`＋`WalletPicker`），連上後變回「重新授權」，不自動接著簽；頁面載入還原連線期間維持 disabled、不閃字。不加說明句、不加警示樣式。理由：授權到期的客戶最可能就是隔很久才回來、錢包上鎖的人；按不下去又沒說明等於一鍵續簽不存在。屬 plan 未涵蓋的 UI 細節、可逆，主線程裁決後於回報中交代（Task 10-fix4）。既有的其他儀表板簽名動作（設定頁、全部平倉）在同一情境的行為不在本 plan 範圍。
 - **R21（第四輪 W-1，2026-12-24）**：錢包連在 wagmi 未設定的鏈時，續簽列的按鈕改為「切換到 Arbitrum」（`useSwitchChain`），切換成功後重抓 connector client、按鈕變回「重新授權」；客戶自己在錢包切鏈也會自動恢復（監看 `chainId` 變動時重抓）。不採「繞過 wagmi client、直接在任意鏈上簽」：那條路依賴「HL 接受任意 `signatureChainId`」且與 onboarding 既有簽名路徑不同，沒有主網實證；切到 Arbitrum 再簽走的是正式機一直在用的路徑。不改 `useSignTypedData.ts`／`wagmi.ts`（onboarding 共用，超出本 plan）。同時收掉第四輪 S-1（重連失敗文案）、S-2、S-3（補測試）。
 - **R22（U8，2026-12-25）**：「合成一則」的載體選既有的 `agent_unauthorized` 告警（本來就是到期當下發、每 24 小時重發），到期鎖定期間把既有熔斷路徑的兩則重複訊息靜音，而不是另外新增第三種訊息與第二套節奏。三則上限只在 `agent_expiry` 鎖存在時生效；沒有鎖而授權不在鏈上代表部位可能真的無人管理，維持不設上限的每日重發（這不是使用者這次要改的訊息，且屬於「關鍵動作失敗要大聲」那一類）。`trip` 總結與 `manual_rearm` 拒絕訊息裡同樣的錯誤指引一併改字，動作順序與清單不動。讀不到鎖內容時一律走原本的一般訊息。
+- **R23（Task 11 驗收，2026-12-25）**：既有測試 `test_corrupt_state_file_treated_as_fresh` 斷言狀態檔鍵集合恰為四個舊鍵；Task 11 新增 `unauthorized_alert_count` 後必然不符。裁決：鍵集合補上新鍵（只改那一行），其餘斷言不動。
+- **R24（第一輪審核 C1 與觀察 O1，2026-12-25）**：靜音與三則上限只適用於「確定已平倉完成」的到期鎖。(1) `agent_expiry_lock` 加判 `phase == "complete"`，未完成／讀不到一律回 None＝全部走改動前的大聲路徑；(2) `auto_rearm_if_cooled_down` 的靜音改用同一個述詞；(3) 平倉完成但有殘留暴險時，`agent_unauthorized` 仍每天一則、**不設三則上限**、不帶「第 n／3 則」結尾。第 (3) 點比使用者的字面指示（「只出現三天」）窄：主線程的判斷是那句話針對的是已平倉、只等續簽的正常鎖定期；部位沒平乾淨而授權已失效屬於無人管理的暴險，持續提醒。**此點為主線程判斷，交付時向使用者明說，使用者可要求改回一律三則。**
