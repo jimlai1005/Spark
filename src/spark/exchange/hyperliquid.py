@@ -215,7 +215,7 @@ class HyperliquidAdapter(ExchangeAdapter):
         return positions
 
     def account_is_flat(self, address: str) -> bool:
-        """預設永續帳本「無部位且無掛單」的**嚴格**確認（plan 2026-12-24 R27）——**唯讀**。
+        """預設永續帳本「無部位且無掛單」的**嚴格**確認（plan 2026-12-24 R27／R28）——**唯讀**。
 
         與 `get_positions`／`get_open_orders`（交易路徑，寬鬆解析、缺鍵給預設值）刻意分開：
         SDK 對「2xx 但非 JSON」不拋例外而回 `{"error": ...}`，寬鬆解析會把它讀成空清單＝
@@ -223,10 +223,24 @@ class HyperliquidAdapter(ExchangeAdapter):
         清單與 `marginSummary.accountValue` 的帳戶狀態、掛單是清單——缺任何預期欄位一律
         `ValueError`（訊息只寫哪個欄位不對，不含回應全文）。
 
+        ⭐ 讀取順序（R28）：**先掛單、後部位**。兩次讀取不是同一時間點；若先讀部位、後讀掛單，
+        一張殘留掛單在兩次讀取之間成交，會被判成「部位讀取時還沒成交、掛單讀取時已不在」＝
+        假的「已清空」。先確認「沒有掛單」之後，既有掛單就不可能再變出部位；後讀的部位看得到
+        在那之前成交的一切。兩個回應都必須完整驗證格式後才回傳（掛單非空時仍要讀並驗證帳戶
+        狀態；任何一邊格式不對一律 `ValueError`）。
+
         回 True 若且唯若所有 `szi == 0`（或 `assetPositions` 為空）且掛單清單為空；
         多單、空單、任一部位、任何一張掛單（含觸發單、reduce-only、母單未成交的子單）都是 False。
-        範圍＝預設 dex 的永續帳本與掛單（與 `get_positions`／`get_open_orders` 同一範圍）。
+        範圍：部位＝預設 dex 的永續帳本（與 `get_positions` 同一範圍）；掛單用不帶 dex 的
+        `frontendOpenOrders`，**包含客戶自己的現貨掛單**——有現貨掛單時回 False
+        （方向是維持大聲，刻意接受）。
         """
+        orders = self._info.frontend_open_orders(address)
+        if not isinstance(orders, list):
+            raise ValueError("frontendOpenOrders 回應不是清單")
+        for o in orders:
+            if not isinstance(o, dict) or "oid" not in o:
+                raise ValueError("frontendOpenOrders 項目缺 oid")
         state = self._info.user_state(address)
         if not isinstance(state, dict):
             raise ValueError("clearinghouseState 回應不是 dict")
@@ -251,12 +265,6 @@ class HyperliquidAdapter(ExchangeAdapter):
                 raise ValueError("position.szi 不是有限數字")
             if szi != 0:
                 has_position = True
-        orders = self._info.frontend_open_orders(address)
-        if not isinstance(orders, list):
-            raise ValueError("frontendOpenOrders 回應不是清單")
-        for o in orders:
-            if not isinstance(o, dict) or "oid" not in o:
-                raise ValueError("frontendOpenOrders 項目缺 oid")
         return not has_position and len(orders) == 0
 
     def get_account_state(self, address: str) -> AccountSnapshot:

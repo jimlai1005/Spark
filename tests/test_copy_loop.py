@@ -286,8 +286,12 @@ def test_u8_r_expiry_lock_with_residual_exposure_and_no_flat_mark_still_sends_tr
 def test_u8_aa_complete_expiry_lock_without_or_with_stale_mark_still_sends_tripped_critical(tmp_path):
     """(aa) 鎖 complete 但沒有標記／標記是上一把鎖的（tripped_at 不符）：tripped critical 照發。"""
     import json
+    from datetime import datetime, timedelta, timezone
     from spark.copytrade.killswitch import EXPIRY_FLAT_MARK_RELPATH
-    _owner_close_arm(tmp_path, reason="agent_expiry")
+    # R28：鎖完成後 300 秒內（確認期間）無標記也靜音；這個測試要的是「過了安靜期」的大聲路徑，
+    # 所以鎖要是 1 小時前觸發的（仍在 2 小時冷靜期內，不會被自動恢復解開）。
+    _owner_close_arm(tmp_path, reason="agent_expiry",
+                     tripped_at=(datetime.now(timezone.utc) - timedelta(hours=1)).isoformat())
     _, notifier, _ = _run(FakeAdapter(), tmp_path=tmp_path)
     _assert_original_tripped_critical(notifier, tmp_path)
     m = tmp_path / EXPIRY_FLAT_MARK_RELPATH

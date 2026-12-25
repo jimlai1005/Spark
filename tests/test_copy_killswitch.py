@@ -31,7 +31,11 @@ from spark.copytrade.killswitch import (
     manual_rearm,
     mark_expiry_lock_flat,
     evaluate,
+    EXPIRY_FLAT_GRACE_S,
+    halt_status,
     expiry_flat_check_pending,
+    expiry_flat_pending_tripped_at,
+    expiry_lock_quiet,
     is_tripped,
     last_owner_close_s,
     owner_close_history,
@@ -1619,11 +1623,11 @@ def test_u8_aa_mark_survives_alongside_trip_written_lock(tmp_path):
 
 
 def test_u8_ai_mark_success_emits_one_warning_log_failure_and_non_pending_do_not(tmp_path, caplog):
-    """(ai) `mark_expiry_lock_flat` 成功時留一行 warning（含 tripped_at 與「已向交易所確認無永續部位、
-    無掛單」）；寫入失敗與非 pending 時沒有這一行。"""
+    """(ai) `mark_expiry_lock_flat` 成功時留一行 warning（含 tripped_at 與「已連續 3 輪向交易所確認
+    無永續部位、無掛單」，R28）；寫入失敗與非 pending 時沒有這一行。"""
     import logging
     caplog.set_level(logging.WARNING)
-    msg = "已向交易所確認無永續部位、無掛單"
+    msg = "已連續 3 輪向交易所確認無永續部位、無掛單"
 
     # 非 pending（沒有鎖）→ 不寫、沒有確認 log
     assert mark_expiry_lock_flat(tmp_path / "nolock") is False
@@ -1650,3 +1654,132 @@ def test_u8_ai_mark_success_emits_one_warning_log_failure_and_non_pending_do_not
     caplog.clear()
     assert mark_expiry_lock_flat(ok_root) is False
     assert not [r for r in caplog.records if msg in r.getMessage()]
+
+
+# ══ plan 2026-12-24 Task 11-fix4（R28）：確認清空前的安靜期、pending 的 tripped_at ═══════════════════
+
+_T0 = 1_800_000_000.0
+
+
+def _quiet_arm(root, *, age_s: float, flat: bool = False, **kw):
+    """`agent_expiry` 鎖，`tripped_at` ＝ `_T0 - age_s`（年齡 age_s 秒，以 `now_s=_T0` 檢查）。"""
+    at = datetime.fromtimestamp(_T0 - age_s, timezone.utc).isoformat()
+    _expiry_arm(root, tripped_at=at, flat=flat, **kw)
+    return at
+
+
+@pytest.mark.parametrize("age,expected", [
+    (0, True), (1, True), (EXPIRY_FLAT_GRACE_S, True),
+    (EXPIRY_FLAT_GRACE_S + 1, False), (10 * 86400, False),
+    (-1, False), (-3600, False),
+], ids=["age0", "age1", "age300", "age301", "age10d", "future_1s", "future_1h"])
+def test_u8_an_quiet_window_bounds(tmp_path, age, expected):
+    """(an) 無標記、鎖 complete 且 residual 為 False：年齡 0／300 → True、301／負值（鎖在未來）→ False。"""
+    _quiet_arm(tmp_path, age_s=age)
+    assert agent_expiry_lock(tmp_path) is None
+    assert expiry_lock_quiet(tmp_path, now_s=_T0) is expected
+
+
+@pytest.mark.parametrize("extra", [{"failures": ["ETH"]}, {"orders_not_cancelled": True}],
+                         ids=["failures", "orders_not_cancelled"])
+def test_u8_an_residual_true_is_never_quiet_without_mark(tmp_path, extra):
+    _quiet_arm(tmp_path, age_s=10, **extra)
+    assert expiry_lock_quiet(tmp_path, now_s=_T0) is False
+
+
+def test_u8_an_residual_none_is_never_quiet(tmp_path):
+    """halt_status 的 residual_exposure 為 None（讀不到 ARM payload 的 tripped_at）→ 不算安靜。"""
+    _expiry_arm(tmp_path, tripped_at="not-a-timestamp", flat=False)
+    assert halt_status(tmp_path)["residual_exposure"] is None
+    assert expiry_lock_quiet(tmp_path, now_s=_T0) is False
+
+
+@pytest.mark.parametrize("phase", ["flatten_in_progress", "", None])
+def test_u8_an_unfinished_lock_is_never_quiet(tmp_path, phase):
+    _quiet_arm(tmp_path, age_s=10, phase=phase)
+    assert expiry_lock_quiet(tmp_path, now_s=_T0) is False
+
+
+@pytest.mark.parametrize("reason", ["drawdown", "leader_revoked", "owner_close", "total_drawdown", ""])
+def test_u8_an_other_reason_is_never_quiet(tmp_path, reason):
+    at = datetime.fromtimestamp(_T0 - 10, timezone.utc).isoformat()
+    p = _arm(tmp_path, tripped_at=at, reason=reason)
+    payload = json.loads(p.read_text())
+    payload["phase"] = "complete"
+    p.write_text(json.dumps(payload))
+    assert expiry_lock_quiet(tmp_path, now_s=_T0) is False
+
+
+def test_u8_an_no_lock_and_corrupt_lock_are_not_quiet(tmp_path):
+    assert expiry_lock_quiet(tmp_path, now_s=_T0) is False
+    p = tmp_path / ARM_FILE_RELPATH
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("[1, 2]")
+    assert expiry_lock_quiet(tmp_path, now_s=_T0) is False
+    p.write_text("{not json")
+    assert expiry_lock_quiet(tmp_path, now_s=_T0) is False
+
+
+def test_u8_an_naive_tripped_at_is_not_quiet(tmp_path):
+    """tripped_at 沒有時區 → 不能證明年齡 → 不算安靜。"""
+    _expiry_arm(tmp_path, tripped_at="2027-01-15T08:00:00", flat=False)
+    now = datetime(2027, 1, 15, 8, 0, 5).timestamp()
+    assert expiry_lock_quiet(tmp_path, now_s=now) is False
+
+
+@pytest.mark.parametrize("age", [0, 10 * 86400, -3600], ids=["fresh", "old", "future"])
+def test_u8_an_matching_mark_is_quiet_regardless_of_age(tmp_path, age):
+    _quiet_arm(tmp_path, age_s=age, flat=True)
+    assert agent_expiry_lock(tmp_path) is not None
+    assert expiry_lock_quiet(tmp_path, now_s=_T0) is True
+
+
+def test_u8_an_stale_mark_does_not_make_an_old_lock_quiet(tmp_path):
+    _quiet_arm(tmp_path, age_s=10 * 86400, flat=False)
+    _write_flat_mark(tmp_path, "2020-01-01T00:00:00+00:00")
+    assert expiry_lock_quiet(tmp_path, now_s=_T0) is False
+
+
+def test_u8_an_internal_exception_is_loud(tmp_path, monkeypatch):
+    import spark.copytrade.killswitch as ks
+    _quiet_arm(tmp_path, age_s=10)
+    assert expiry_lock_quiet(tmp_path, now_s=_T0) is True
+
+    def _boom(*a, **k):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(ks, "halt_status", _boom)
+    assert expiry_lock_quiet(tmp_path, now_s=_T0) is False
+
+
+def test_u8_an_default_clock_is_the_wall_clock(tmp_path):
+    import time as _time
+    now = _time.time()
+    p = _expiry_arm(tmp_path, tripped_at=datetime.fromtimestamp(now - 5, timezone.utc).isoformat(),
+                    flat=False)
+    assert expiry_lock_quiet(tmp_path) is True
+    p.unlink()
+    _expiry_arm(tmp_path, tripped_at=datetime.fromtimestamp(now - 3600, timezone.utc).isoformat(),
+                flat=False)
+    assert expiry_lock_quiet(tmp_path) is False
+
+
+def test_u8_an_auto_rearm_is_silent_inside_grace_and_warns_after(tmp_path):
+    """auto_rearm_if_cooled_down 用自己的 now_s 傳給安靜期判斷：300 秒內零通知、之後 rearm_blocked warn。"""
+    _quiet_arm(tmp_path, age_s=EXPIRY_FLAT_GRACE_S)
+    n = RecordingNotifier()
+    assert auto_rearm_if_cooled_down(tmp_path, CopySettings(), n, now_s=_T0) is False
+    assert n.records == []
+    n2 = RecordingNotifier()
+    assert auto_rearm_if_cooled_down(tmp_path, CopySettings(), n2, now_s=_T0 + 1) is False
+    assert [r[3] for r in n2.records] == ["rearm_blocked:agent_expiry"]
+
+
+def test_u8_an_pending_tripped_at_returns_the_lock_string_only_when_pending(tmp_path):
+    assert expiry_flat_pending_tripped_at(tmp_path) is None                 # 沒鎖
+    at = _quiet_arm(tmp_path, age_s=10)
+    assert expiry_flat_pending_tripped_at(tmp_path) == at                   # pending → 字串
+    assert expiry_flat_check_pending(tmp_path) is True
+    _write_flat_mark(tmp_path, at)
+    assert expiry_flat_pending_tripped_at(tmp_path) is None                 # 已確認
+    assert expiry_flat_check_pending(tmp_path) is False

@@ -131,3 +131,61 @@ def test_u8_ag_position_and_order_both_present_is_not_flat():
 def test_u8_ag_numeric_szi_types_are_accepted():
     assert _flat(_state(0, 0.0), []) is True
     assert _flat(_state(1), []) is False
+
+
+# ── (ak) R28：先掛單、後部位；兩次讀取之間成交不得被判成清空 ─────────────────────
+
+class _RaceInfo:
+    """記錄呼叫順序；`fill_after` 指定「第 N 個被呼叫的讀取回應之後」唯一一張掛單成交變成部位。"""
+
+    def __init__(self, *, fill_after: int):
+        self.calls: list[str] = []
+        self._fill_after = fill_after
+        self._filled = False
+
+    def _tick(self, name: str) -> None:
+        self.calls.append(name)
+
+    def _maybe_fill_after(self) -> None:
+        if len(self.calls) == self._fill_after:
+            self._filled = True
+
+    def frontend_open_orders(self, address):
+        self._tick("frontend_open_orders")
+        out = [] if self._filled else [_order(7)]
+        self._maybe_fill_after()
+        return out
+
+    def user_state(self, address):
+        self._tick("user_state")
+        out = _state("1.5") if self._filled else _state()
+        self._maybe_fill_after()
+        return out
+
+
+def test_u8_ak_reads_open_orders_before_user_state():
+    info = _RaceInfo(fill_after=99)           # 不觸發成交
+    HyperliquidAdapter(network="testnet", info=info).account_is_flat("0xme")
+    assert info.calls == ["frontend_open_orders", "user_state"]
+
+
+def test_u8_ak_order_fills_between_the_two_reads_is_not_flat():
+    """第四輪 C1 情境：殘留掛單在兩次讀取之間成交。先讀掛單（還在）→ 成交 → 後讀部位（看到部位）。"""
+    info = _RaceInfo(fill_after=1)            # 第一個被呼叫的讀取之後成交
+    adapter = HyperliquidAdapter(network="testnet", info=info)
+    assert adapter.account_is_flat("0xme") is False
+    assert info.calls == ["frontend_open_orders", "user_state"]
+
+
+@pytest.mark.parametrize("bad_state", [{"error": "x"}, {}, None, {"assetPositions": []}],
+                         ids=["sdk_error", "empty", "none", "no_marginSummary"])
+def test_u8_ak_nonempty_orders_with_malformed_state_raises(bad_state):
+    with pytest.raises(ValueError):
+        _flat(bad_state, [_order()])
+
+
+@pytest.mark.parametrize("bad_orders", [{}, None, "x", ["x"], [{"coin": "ETH"}]],
+                         ids=["dict", "none", "str", "item_not_dict", "item_no_oid"])
+def test_u8_ak_position_with_malformed_orders_raises(bad_orders):
+    with pytest.raises(ValueError):
+        _flat(_state("1"), bad_orders)

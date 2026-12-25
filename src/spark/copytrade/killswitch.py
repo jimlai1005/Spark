@@ -268,6 +268,14 @@ def halt_status(root: Path) -> dict | None:
 # 綁定單一把鎖——上一把鎖留下的舊標記自然失效，不必刪。
 EXPIRY_FLAT_MARK_RELPATH = Path("var/copytrade/agent_expiry_flat.json")
 
+# R28：永久靜音必須建立在「跨輪次、連續多次」的正面讀取上，不是一次觀察。
+# 引擎連續 `EXPIRY_FLAT_CONFIRM_READS` 輪（每次計入的讀取至少相隔 `EXPIRY_FLAT_CONFIRM_MIN_GAP_S`
+# 秒）都向交易所讀到「無部位且無掛單」才寫標記；確認期間（尚無標記）鎖完成後
+# `EXPIRY_FLAT_GRACE_S` 秒內的重複告警先安靜（見 `expiry_lock_quiet`）。
+EXPIRY_FLAT_CONFIRM_READS = 3
+EXPIRY_FLAT_CONFIRM_MIN_GAP_S = 30
+EXPIRY_FLAT_GRACE_S = 300
+
 
 def _read_json_dict(path: Path) -> dict | None:
     """讀 JSON 檔且必為 dict；讀不到／壞掉／不是 dict 一律 None（絕不 raise）。"""
@@ -294,16 +302,23 @@ def _flat_mark_matches(root: Path, tripped_at: str) -> bool:
     return mark is not None and mark.get("tripped_at") == tripped_at
 
 
-def expiry_flat_check_pending(root: Path) -> bool:
+def expiry_flat_pending_tripped_at(root: Path) -> str | None:
     """`agent_expiry` 鎖已 `phase == "complete"`、但還沒有與該鎖 `tripped_at` 相符的「已確認清空」
-    標記 → True（呼叫端該去向交易所讀一次部位與掛單）；其餘（沒鎖、別種鎖、未完成、鎖檔讀不到、
-    已有相符標記）→ False。絕不 raise。"""
+    標記 → 回該鎖的 `tripped_at` 字串（呼叫端該去向交易所讀一次）；其餘（沒鎖、別種鎖、
+    未完成、鎖檔讀不到、已有相符標記）→ None。絕不 raise。"""
     try:
         tripped_at = _complete_expiry_lock_tripped_at(root)
-        return tripped_at is not None and not _flat_mark_matches(root, tripped_at)
+        if tripped_at is None or _flat_mark_matches(root, tripped_at):
+            return None
+        return tripped_at
     except Exception:  # noqa: BLE001 —— 判不出來就當作「不 pending」；靜音另有 agent_expiry_lock 把關
-        logger.warning("expiry_flat_check_pending 判定失敗", exc_info=True)
-        return False
+        logger.warning("expiry_flat_pending_tripped_at 判定失敗", exc_info=True)
+        return None
+
+
+def expiry_flat_check_pending(root: Path) -> bool:
+    """`expiry_flat_pending_tripped_at(root)` 非 None（定義見該函式）。絕不 raise。"""
+    return expiry_flat_pending_tripped_at(root) is not None
 
 
 def mark_expiry_lock_flat(root: Path) -> bool:
@@ -337,8 +352,8 @@ def mark_expiry_lock_flat(root: Path) -> bool:
         # 刻意用 warning：本 repo 的 root logger 停在 WARNING，info 進不了 journald；
         # 這是「從此刻起靜音」的狀態轉換，必須有外部可查的紀錄（不寫 alerts.log，避免動到心跳告警計數）。
         logger.warning(
-            "到期鎖清空標記已寫入（tripped_at=%s）：已向交易所確認無永續部位、無掛單，"
-            "此後到期鎖定改為每日提醒、最多三則", tripped_at)
+            "到期鎖清空標記已寫入（tripped_at=%s）：已連續 %d 輪向交易所確認無永續部位、無掛單，"
+            "此後到期鎖定改為每日提醒、最多三則", tripped_at, EXPIRY_FLAT_CONFIRM_READS)
         return True
     except Exception:  # noqa: BLE001
         logger.warning("mark_expiry_lock_flat 失敗", exc_info=True)
@@ -365,6 +380,39 @@ def agent_expiry_lock(root: Path) -> dict | None:
     if tripped_at is None or not _flat_mark_matches(root, tripped_at):
         return None
     return status
+
+
+def expiry_lock_quiet(root: Path, *, now_s: float | None = None) -> bool:
+    """到期鎖定期間，「每輪重複的 tripped／rearm_blocked 告警」是否該安靜。任何例外 → False（大聲）。
+
+    回 True 若且唯若下列任一成立：
+    (i)  `agent_expiry_lock(root) is not None`——已連續確認清空、標記已寫（該函式本身不改）；
+    (ii) 確認期間的短暫安靜期（R28）：鎖是 `agent_expiry`、`phase == "complete"`、鎖檔的
+         `residual_exposure` **恰為 False**（True 或 None 都不算）、`tripped_at` 能解析成帶時區
+         的時間，且 `0 <= now_s − tripped_at <= EXPIRY_FLAT_GRACE_S`（`tripped_at` 在未來＝
+         負值＝不算）。理由：正常平倉後要連讀三輪才寫標記，這段期間若每輪都發 `tripped`
+         ／`rearm_blocked`，就會先吵一次使用者要求拿掉的兩則訊息。
+    已知並接受：鎖檔沒有殘留旗標、但帳戶其實沒清空時，兩則訊息最多晚 `EXPIRY_FLAT_GRACE_S` 秒開始。
+    不寫、不讀交易所；`agent_watch` 的三則上限與「已向交易所確認」文字仍只看 `agent_expiry_lock`。
+    """
+    try:
+        if agent_expiry_lock(root) is not None:
+            return True
+        tripped_at = _complete_expiry_lock_tripped_at(root)
+        if tripped_at is None:
+            return False
+        status = halt_status(root)
+        if status is None or status.get("residual_exposure") is not False:
+            return False
+        tripped_dt = datetime.fromisoformat(tripped_at)
+        if tripped_dt.tzinfo is None:
+            return False
+        now = time.time() if now_s is None else now_s
+        age = now - tripped_dt.timestamp()
+        return 0 <= age <= EXPIRY_FLAT_GRACE_S
+    except Exception:  # noqa: BLE001 —— 判不出來就大聲
+        logger.warning("expiry_lock_quiet 判定失敗，維持大聲", exc_info=True)
+        return False
 
 
 OWNER_CLOSE_ARCHIVE_RELPATH = Path("var/copytrade/owner_close_archive")
@@ -629,7 +677,8 @@ def auto_rearm_if_cooled_down(root: Path, settings: CopySettings, notifier: Noti
     # ⭐ 2026-12-25（plan U8／R22）：`agent_expiry` 的鎖不靠冷靜期解除（唯一解法是錢包主人
     # 重新授權、引擎自動解鎖），且「到期鎖定」的通知已合成 `agent_unauthorized` 一則
     # （每天一次、最多三則）——這裡不再每輪重發叫人去人工處理的 warn。
-    if agent_expiry_lock(root) is not None:
+    # R28：靜音含「確認清空前的 300 秒安靜期」，所以看 expiry_lock_quiet 而非 agent_expiry_lock。
+    if expiry_lock_quiet(root, now_s=now_s):
         return False
     if not rearm_allowed_for(reason):
         return _stay(

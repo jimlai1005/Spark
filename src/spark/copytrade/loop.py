@@ -38,8 +38,8 @@ from spark.copytrade.equity import (SAMPLES_RELPATH, _load, perp_equity_view,
 from spark.copytrade.follower_flow import apply_follower_flows
 from spark.copytrade.killswitch import (REASON_COST_BREACH, REASON_ROLLING_DRAWDOWN,
                                         REASON_TOTAL_DRAWDOWN, DrawdownStatus,
-                                        agent_expiry_lock, auto_rearm_if_cooled_down,
-                                        evaluate, is_tripped, owner_close_terminal, trip)
+                                        auto_rearm_if_cooled_down, evaluate,
+                                        expiry_lock_quiet, is_tripped, owner_close_terminal, trip)
 from spark.copytrade.leader_equity import LeaderEquityUnavailable, read_leader_equity
 from spark.copytrade.leader_flow import adjusted_leader_equity
 from spark.copytrade.notifier import Notifier
@@ -126,7 +126,8 @@ def run_cycle(adapter, ex, settings: CopySettings, notifier: Notifier,
         # ⭐ 2026-12-25（plan U8／R22）：`agent_expiry` 鎖定期間不發這則「re-arm＝人工刪除
         # 該檔」——對這種鎖是錯的指引（正確解法是錢包主人重新授權、引擎自動解鎖）。
         # 對營運者的唯一通知是 agent_watch 的 `agent_unauthorized`（每天一則、最多三則）。
-        if agent_expiry_lock(root) is not None:
+        # R28：含確認清空前的 300 秒安靜期（expiry_lock_quiet），不只看已寫標記。
+        if expiry_lock_quiet(root):
             return tripped_report()
         notifier.critical(
             "killswitch",

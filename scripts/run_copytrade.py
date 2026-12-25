@@ -107,7 +107,9 @@ from spark.copytrade.killswitch import (ALERTS_LOG_RELPATH, REASON_AGENT_EXPIRY,
                                         DrawdownStatus, agent_expiry_lock,
                                         announce_owner_close_history,
                                         check_drawdown, count_alerts,
-                                        expiry_flat_check_pending, halt_status,
+                                        EXPIRY_FLAT_CONFIRM_MIN_GAP_S,
+                                        EXPIRY_FLAT_CONFIRM_READS,
+                                        expiry_flat_pending_tripped_at, halt_status,
                                         is_tripped, mark_expiry_lock_flat,
                                         rearm_after_agent_renewal, trip)
 from spark.copytrade.loop import main_loop, run_cycle, tripped_report
@@ -425,31 +427,75 @@ def handle_agent_expiry(agent_view: AgentView | None, *, state_root: Path,
             logger.exception("代理授權到期收尾失敗的告警也送不出去")
 
 
-def confirm_expiry_lock_flat(adapter, ex, state_root: Path) -> None:
-    """向交易所確認 `agent_expiry` 鎖之後帳戶真的清空，才寫「已確認清空」標記（plan R25／R27）。絕不 raise。
+class ExpiryFlatConfirmer:
+    """向交易所**連續多輪**確認 `agent_expiry` 鎖之後帳戶真的清空，才寫「已確認清空」標記
+    （plan R25／R27／R28）。`cycle()` 每輪呼叫一次 `confirmer()`；絕不 raise。
 
     ⭐ 靜音（`killswitch.agent_expiry_lock`）只建立在這裡讀到的事實上，不是鎖檔的記載：
     鎖檔只說「我們做過什麼」，單張撤單失敗、IOC 部分成交、快照之後才成交的掛單，鎖檔都長得
-    像乾淨完成。`expiry_flat_check_pending` 為假（沒鎖、別種鎖、未完成、已確認）→ 直接 return，
-    **不做任何交易所讀取**；為真 → 只呼叫 `adapter.account_is_flat(ex.my_address)`——它對原始
-    回應做嚴格的形狀驗證（缺欄位、非預期型別一律 raise），**不**走交易路徑上寬鬆解析的
-    `get_positions`／`get_open_orders`（2xx 但內容不是帳戶資料時它們會回空清單＝假的「已清空」）。
-    拋任何例外（讀不到 ≠ 沒部位）或回 False（還有部位或掛單）→ 不寫標記（維持改動前的大聲
-    路徑，下一輪再讀）；回 True 才 `mark_expiry_lock_flat`。只有讀取，沒有任何交易所寫入。
+    像乾淨完成。只呼叫 `adapter.account_is_flat(ex.my_address)`——它對原始回應做嚴格的形狀驗證
+    （缺欄位、非預期型別一律 raise），**不**走交易路徑上寬鬆解析的 `get_positions`／
+    `get_open_orders`（2xx 但內容不是帳戶資料時它們會回空清單＝假的「已清空」）。
+
+    ⭐ R28：一次觀察不是事實（第四輪 C1：殘留掛單在單次確認的兩個讀取之間成交仍會被判成清空）。
+    永久靜音要求**連續** `EXPIRY_FLAT_CONFIRM_READS` 次讀到清空，且每次計入的讀取相隔至少
+    `EXPIRY_FLAT_CONFIRM_MIN_GAP_S` 秒（輪距被設很短時不讓三次擠在同一瞬間）。規則：
+    a. 不 pending（沒鎖、別種鎖、未完成、已確認）→ `streak = 0`、不讀交易所；
+    b. pending 但 `tripped_at` 與追蹤中的不同（新的一把鎖）→ 先歸零、改追蹤新的；
+    c. `streak > 0` 且距上一次計入不到最小間隔 → 本輪不讀、不加、不歸零；
+    d. 每輪最多讀一次：拋例外（讀不到 ≠ 沒部位）或回傳值 `is not True` → 歸零；`is True` → +1；
+    e. 達到門檻 → `mark_expiry_lock_flat`；回 False（寫檔失敗）時 `streak` 不動，下一輪再讀再試。
+    狀態只在記憶體：程序重啟＝從 0 重來（方向安全：只會讓靜音更晚）。只有讀取，沒有任何交易所寫入。
     """
-    try:
-        if not expiry_flat_check_pending(state_root):
-            return
+
+    def __init__(self, adapter, ex, state_root: Path, *, monotonic_fn=time.monotonic) -> None:
+        self._adapter = adapter
+        self._ex = ex
+        self._state_root = state_root
+        self._monotonic = monotonic_fn
+        self._tracked: str | None = None
+        self._streak = 0
+        self._last_counted: float | None = None
+
+    @property
+    def streak(self) -> int:
+        return self._streak
+
+    def __call__(self) -> None:
         try:
-            flat = adapter.account_is_flat(ex.my_address)
-        except Exception as e:  # noqa: BLE001 —— 讀不到／回應格式不對 ≠ 沒部位：不寫標記
-            logger.warning("到期鎖清空確認：讀取交易所失敗或回應格式不對，維持大聲路徑（%r）", e)
+            self._run()
+        except Exception:  # noqa: BLE001 —— 跑在 cycle() 內，絕不 raise
+            logger.exception("到期鎖清空確認失敗")
+
+    def _run(self) -> None:
+        tripped_at = expiry_flat_pending_tripped_at(self._state_root)
+        if tripped_at is None:
+            self._streak = 0
+            self._tracked = None
+            self._last_counted = None
+            return
+        if tripped_at != self._tracked:
+            self._tracked = tripped_at
+            self._streak = 0
+            self._last_counted = None
+        if self._streak > 0 and self._last_counted is not None:
+            if self._monotonic() - self._last_counted < EXPIRY_FLAT_CONFIRM_MIN_GAP_S:
+                return
+        try:
+            flat = self._adapter.account_is_flat(self._ex.my_address)
+        except Exception as e:  # noqa: BLE001 —— 讀不到／回應格式不對 ≠ 沒部位：歸零
+            logger.warning("到期鎖清空確認：讀取交易所失敗或回應格式不對，連續次數歸零（%r）", e)
+            self._streak = 0
+            self._last_counted = None
             return
         if flat is not True:
+            self._streak = 0
+            self._last_counted = None
             return
-        mark_expiry_lock_flat(state_root)
-    except Exception:  # noqa: BLE001 —— 跑在 cycle() 內，絕不 raise
-        logger.exception("到期鎖清空確認失敗")
+        self._streak += 1
+        self._last_counted = self._monotonic()
+        if self._streak >= EXPIRY_FLAT_CONFIRM_READS:
+            mark_expiry_lock_flat(self._state_root)
 
 
 def make_heartbeat_publisher(*, account_id: str | None, state_root: Path,
@@ -900,6 +946,8 @@ def main(argv: list[str] | None = None) -> None:
         adapter=adapter, ex=ex, notifier=notifier, state_root=state_root)
     # 上一輪有寫入被交易所以「代理不存在」類片語拒絕 → 下一輪強制查鏈上（D10）。
     agent_force = [False]
+    # R28：連續多輪確認帳戶清空的記憶體狀態（重啟＝從 0 重來）。
+    confirm_expiry_flat = ExpiryFlatConfirmer(adapter, ex, state_root)
 
     def cycle():
         # ⭐ 心跳的本輪快照。每個出口在 return 之前更新它，`finally` 統一發布一次
@@ -922,9 +970,9 @@ def main(argv: list[str] | None = None) -> None:
                                     wind_down=expiry_wind_down,
                                     now_ms=int(_now_s() * 1000),
                                     flatten_enabled=copy_settings.agent_expiry_flatten)
-                # R25：靜音只建立在交易所讀到的事實上——鎖已完成但尚未確認清空時，
-                # 這裡讀一次部位與掛單；讀不到／還有東西就維持大聲，下一輪再讀。
-                confirm_expiry_lock_flat(adapter, ex, state_root)
+                # R25／R28：靜音只建立在交易所讀到的事實上——鎖已完成但尚未確認清空時，
+                # 這裡每輪讀一次；連續三輪都讀到「無部位、無掛單」才寫標記，其餘維持大聲。
+                confirm_expiry_flat()
             res = watch.refresh()
             if res is None:
                 # leader 已被撤銷、收尾已執行（或已大聲失敗）→ 本輪起零交易動作。
