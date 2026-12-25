@@ -334,6 +334,11 @@ def mark_expiry_lock_flat(root: Path) -> bool:
             except OSError:
                 pass
             return False
+        # 刻意用 warning：本 repo 的 root logger 停在 WARNING，info 進不了 journald；
+        # 這是「從此刻起靜音」的狀態轉換，必須有外部可查的紀錄（不寫 alerts.log，避免動到心跳告警計數）。
+        logger.warning(
+            "到期鎖清空標記已寫入（tripped_at=%s）：已向交易所確認無永續部位、無掛單，"
+            "此後到期鎖定改為每日提醒、最多三則", tripped_at)
         return True
     except Exception:  # noqa: BLE001
         logger.warning("mark_expiry_lock_flat 失敗", exc_info=True)

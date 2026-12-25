@@ -1616,3 +1616,37 @@ def test_u8_aa_mark_survives_alongside_trip_written_lock(tmp_path):
     assert expiry_flat_check_pending(tmp_path) is True
     assert mark_expiry_lock_flat(tmp_path) is True
     assert agent_expiry_lock(tmp_path) is not None
+
+
+def test_u8_ai_mark_success_emits_one_warning_log_failure_and_non_pending_do_not(tmp_path, caplog):
+    """(ai) `mark_expiry_lock_flat` 成功時留一行 warning（含 tripped_at 與「已向交易所確認無永續部位、
+    無掛單」）；寫入失敗與非 pending 時沒有這一行。"""
+    import logging
+    caplog.set_level(logging.WARNING)
+    msg = "已向交易所確認無永續部位、無掛單"
+
+    # 非 pending（沒有鎖）→ 不寫、沒有確認 log
+    assert mark_expiry_lock_flat(tmp_path / "nolock") is False
+    assert not [r for r in caplog.records if msg in r.getMessage()]
+
+    # 寫入失敗 → 沒有確認 log
+    at, _ = _hours_ago(999)
+    fail_root = tmp_path / "fail"
+    _expiry_arm(fail_root, tripped_at=at, flat=False)
+    (fail_root / EXPIRY_FLAT_MARK_RELPATH).mkdir(parents=True)
+    assert mark_expiry_lock_flat(fail_root) is False
+    assert not [r for r in caplog.records if msg in r.getMessage()]
+
+    # 成功 → 恰好一行 warning，含 tripped_at
+    ok_root = tmp_path / "ok"
+    _expiry_arm(ok_root, tripped_at=at, flat=False)
+    caplog.clear()
+    assert mark_expiry_lock_flat(ok_root) is True
+    hits = [r for r in caplog.records if msg in r.getMessage()]
+    assert len(hits) == 1 and hits[0].levelno == logging.WARNING
+    assert at in hits[0].getMessage()
+
+    # 已確認 → 再呼叫是非 pending → 不再留 log
+    caplog.clear()
+    assert mark_expiry_lock_flat(ok_root) is False
+    assert not [r for r in caplog.records if msg in r.getMessage()]

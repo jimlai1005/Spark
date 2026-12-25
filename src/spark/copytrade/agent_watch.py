@@ -417,7 +417,7 @@ class AgentWatch:
         else:
             n = st.unauthorized_alert_count + 1     # 這一則送出後的計數
             text = (f"代理授權已到期：錢包 {self._user}，使用中的代理 {view.address}。"
-                    "到期前已自動平倉並停止跟單（已確認帳戶無部位、無掛單）；"
+                    "到期前已自動平倉並停止跟單（已向交易所確認無永續部位、無掛單）；"
                     "錢包主人到儀表板按重新授權後會自動恢復，不需人工處理（請勿手動刪除鎖定檔）。"
                     f"（第 {n}／{EXPIRY_LOCK_ALERT_MAX} 則，每天一則）")
         delivered = self._notify("critical", text, "agent_unauthorized")

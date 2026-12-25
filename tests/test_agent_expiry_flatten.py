@@ -45,6 +45,7 @@ from spark.copytrade.loop import run_cycle as real_run_cycle
 from spark.copytrade.notifier import RecordingNotifier
 from spark.exchange.base import OpenOrder, Position
 from spark.exchange.fakes import FakeAdapter
+from spark.exchange.hyperliquid import HyperliquidAdapter as _RealHLAdapter  # 在任何 monkeypatch 之前取得真類別
 from spark.filet.engine_health import heartbeat_path_for
 from spark.keystore.envfile import EnvFileKeyStore
 from tests.test_run_copytrade_wiring import _LEADER, _ME, _exchange_dir, _wire_env
@@ -104,17 +105,39 @@ class _AgentAdapter(FakeAdapter):
             self._positions = [p for p in self._positions if p is not None]
         return res
 
-    def get_positions(self, address):
-        res = super().get_positions(address)
-        if self._world.positions_read_error and self._lock_complete():
-            raise ConnectionResetError("get_positions: connection reset")
+    def account_is_flat(self, address):
+        """plan R27：確認清空只走這一個讀取。鎖 `phase=complete` 之後才套用注入：
+        `positions_read_error`／`orders_read_error`＝連線例外；`user_state_override`／
+        `orders_override` 不為 `_UNSET` 時改走**真的** `HyperliquidAdapter.account_is_flat`＋
+        假的 `_info`（真實解析路徑，缺欄位就 raise）。其餘依假交易所的部位與掛單回答。"""
+        res = super().account_is_flat(address)
+        w = self._world
+        if self._lock_complete():
+            if w.positions_read_error or w.orders_read_error:
+                raise ConnectionResetError("account_is_flat: connection reset")
+            if w.user_state_override is not _UNSET or w.orders_override is not _UNSET:
+                user_state = (w.user_state_override if w.user_state_override is not _UNSET
+                              else {"assetPositions": [], "marginSummary": {"accountValue": "0"}})
+                orders = w.orders_override if w.orders_override is not _UNSET else []
+                return _RealHLAdapter(network="testnet",
+                                      info=_ShapeInfo(user_state, orders)).account_is_flat(address)
         return res
 
-    def get_open_orders(self, address):
-        res = super().get_open_orders(address)
-        if self._world.orders_read_error and self._lock_complete():
-            raise ConnectionResetError("get_open_orders: connection reset")
-        return res
+
+_UNSET = object()
+
+
+class _ShapeInfo:
+    """真 adapter 的假 `_info`：兩個讀取回注入的原始回應（可為任意形狀）。"""
+
+    def __init__(self, user_state, orders):
+        self._user_state, self._orders = user_state, orders
+
+    def user_state(self, address):
+        return self._user_state
+
+    def frontend_open_orders(self, address):
+        return self._orders
 
 
 def _order(oid: int) -> OpenOrder:
@@ -143,6 +166,8 @@ class _World:
         self.close_leaves = Decimal("0")
         self.positions_read_error = False
         self.orders_read_error = False
+        self.user_state_override = _UNSET       # R27：確認讀取改走真 adapter 解析的原始 clearinghouseState 回應
+        self.orders_override = _UNSET           # 同上，frontendOpenOrders 回應
         self.run_cycle_calls = 0                    # 全部 run_cycle 呼叫
         self.live_cycles = 0                        # 其中「未熔斷、走到替身」的輪數
         self.state_root = tmp_path / "state"
@@ -331,9 +356,11 @@ def test_04_already_tripped_never_flattens_twice(world):
         rep = world.run()
         assert rep.tripped is True
         assert is_tripped(world.state_root)                   # 視窗內不得被「解鎖」刪掉
-    # ⭐ wind_down 只跑過一次（撤單 2、平倉 1）；讀部位 2 次＝收尾快照 1 次＋確認清空 1 次
-    # （plan R25／R26），確認後不再讀（之後 3 輪沒有增加）。
-    assert len(world.adapter.calls["get_positions"]) == 2
+    # ⭐ wind_down 只跑過一次（撤單 2、平倉 1）；讀部位 1 次＝收尾快照（plan R26；R27 起確認清空
+    # 改走 `account_is_flat`，不再經 get_positions），`account_is_flat` 1 次＝確認清空，
+    # 確認後不再讀（之後 3 輪沒有增加）。
+    assert len(world.adapter.calls["get_positions"]) == 1
+    assert len(world.adapter.calls["account_is_flat"]) == 1
     assert len(world.cancels) == 2 and len(world.closes) == 1
     assert world.arm_path.read_bytes() == arm_bytes           # 鎖檔也沒被重寫
     assert world.live_cycles == 0
@@ -959,23 +986,25 @@ def _assert_loud(world, unauth, *, days: int = 5):
 
 def test_u8_v_clean_flatten_writes_mark_same_round_then_silent_three_messages(world):
     """(v) 平倉乾淨：同一輪就向（會反映交易的）假交易所確認清空並寫標記；之後靜音、到期後三則
-    （含「已確認帳戶無部位、無掛單」「第 n／3 則」）、第 4、5 天不發；確認後不再讀。"""
+    （含「已向交易所確認無永續部位、無掛單」「第 n／3 則」）、第 4、5 天不發；確認後不再讀。"""
     vu = _trip_at_600s(world)
     assert world.run().tripped is True
     assert len(world.closes) == 1 and world.adapter._positions == [] and world.adapter._open_orders == []
     mark = json.loads(world.flat_mark_path.read_text())      # 同一輪就寫出
     assert mark["tripped_at"] == world.arm()["tripped_at"]
-    n_reads = (len(world.adapter.calls["get_positions"]), len(world.adapter.calls["get_open_orders"]))
+    assert len(world.adapter.calls["account_is_flat"]) == 1
+    n_reads = (len(world.adapter.calls["get_positions"]), len(world.adapter.calls["get_open_orders"]),
+               len(world.adapter.calls["account_is_flat"]))
     world.now += 30
     world.run()
-    assert (len(world.adapter.calls["get_positions"]),
-            len(world.adapter.calls["get_open_orders"])) == n_reads    # 確認之後不再讀
+    assert (len(world.adapter.calls["get_positions"]), len(world.adapter.calls["get_open_orders"]),
+            len(world.adapter.calls["account_is_flat"])) == n_reads    # 確認之後不再讀
     unauth = _expire_and_run_days(world, vu)
     keys = [r[3] for r in world.notifier.records]
     assert "tripped" not in keys and "rearm_blocked:agent_expiry" not in keys
     assert len(unauth) == 3
     for i, r in enumerate(unauth, start=1):
-        assert "已確認帳戶無部位、無掛單" in r[2] and f"第 {i}／3 則" in r[2]
+        assert "已向交易所確認無永續部位、無掛單" in r[2] and f"第 {i}／3 則" in r[2]
         assert "無人管理" not in r[2]
     assert len(world.closes) == 1
 
@@ -1043,7 +1072,7 @@ def test_u8_z_read_failure_never_writes_mark_cycle_does_not_raise_then_clean_rea
     world.run()
     assert [r[3] for r in world.notifier.records].count("tripped") == n_tripped   # 之後靜音
     unauth = _expire_and_run_days(world, vu)
-    assert len(unauth) == 3 and all("已確認帳戶無部位、無掛單" in r[2] for r in unauth)
+    assert len(unauth) == 3 and all("已向交易所確認無永續部位、無掛單" in r[2] for r in unauth)
 
 
 def test_u8_aa_wiring_stale_mark_from_previous_lock_stays_loud_while_account_not_flat(world):
@@ -1110,6 +1139,7 @@ def test_u8_ac_no_exchange_reads_unless_pending(world, variant):
         world.now += 60
     assert world.adapter.calls["get_positions"] == []
     assert world.adapter.calls["get_open_orders"] == []
+    assert world.adapter.calls["account_is_flat"] == []
     assert not world.flat_mark_path.exists()
 
 
@@ -1128,12 +1158,13 @@ def test_u8_ad_new_position_after_confirmation_stays_silent_and_is_not_read(worl
     vu = _trip_at_600s(world)
     world.run()
     assert world.flat_mark_path.exists()
-    reads = (len(world.adapter.calls["get_positions"]), len(world.adapter.calls["get_open_orders"]))
+    reads = (len(world.adapter.calls["get_positions"]), len(world.adapter.calls["get_open_orders"]),
+             len(world.adapter.calls["account_is_flat"]))
     world.adapter._positions.append(_long_eth())               # 客戶自己開的倉
     world.adapter._open_orders.append(_order(99))
     unauth = _expire_and_run_days(world, vu)
-    assert (len(world.adapter.calls["get_positions"]),
-            len(world.adapter.calls["get_open_orders"])) == reads
+    assert (len(world.adapter.calls["get_positions"]), len(world.adapter.calls["get_open_orders"]),
+            len(world.adapter.calls["account_is_flat"])) == reads
     keys = [r[3] for r in world.notifier.records]
     assert "tripped" not in keys and "rearm_blocked:agent_expiry" not in keys
     assert len(unauth) == 3
@@ -1163,3 +1194,155 @@ def test_u8_vii_confirm_is_called_only_after_the_first_handle_agent_expiry(world
     world.now += 30
     world.run()
     assert world.flat_mark_path.exists()           # 下一輪開頭確認
+
+
+# ══ plan 2026-12-24 Task 11-fix3（R27）：確認清空要有格式正確的正面證據 ═══════════════════════════
+
+_MALFORMED_STATES = [
+    pytest.param({"error": "Could not parse JSON: <html>maintenance</html>"}, id="sdk_error_dict"),
+    pytest.param({}, id="empty_json"),
+    pytest.param(None, id="none"),
+    pytest.param({"assetPositions": []}, id="no_marginSummary"),
+]
+
+
+@pytest.mark.parametrize("state", _MALFORMED_STATES)
+def test_u8_ah_malformed_2xx_with_residual_position_never_writes_mark_and_stays_loud(world, state):
+    """(ah) 有殘留部位（平倉只成交一部分）的完成鎖＋確認讀到「格式不對的 2xx」（走**真的**
+    `HyperliquidAdapter.account_is_flat` 解析）：不寫標記、維持大聲；格式不對的回應反覆出現也不會靜音。
+    （改動前這種回應被 `get_positions` 讀成空清單＝假的「已清空」。）"""
+    vu = _trip_at_600s(world)
+    world.close_leaves = Decimal("1")
+    world.user_state_override = state
+    assert world.run().tripped is True
+    assert [p.szi for p in world.adapter._positions] == [Decimal("1")]
+    for _ in range(3):
+        world.now += 60
+        world.run()
+    assert len(world.adapter.calls["account_is_flat"]) >= 4      # 每輪都重試確認
+    assert not world.flat_mark_path.exists()
+    _assert_loud(world, _expire_and_run_days(world, vu))
+
+
+@pytest.mark.parametrize("orders", [{}, {"error": "x"}, None, ["x"], [{"coin": "ETH"}]],
+                         ids=["empty_dict", "error_dict", "none", "item_not_dict", "item_no_oid"])
+def test_u8_ah_malformed_open_orders_response_never_writes_mark(world, orders):
+    """(ah) 掛單回應格式不對：即使 clearinghouseState 正常且是空的，也不寫標記、維持大聲。"""
+    vu = _trip_at_600s(world)
+    world.orders_override = orders
+    assert world.run().tripped is True
+    assert not world.flat_mark_path.exists()
+    _assert_loud(world, _expire_and_run_days(world, vu))
+
+
+def test_u8_ah_well_formed_empty_response_through_real_adapter_marks_and_silences(world):
+    """(ah 的對照組) 同一條真實解析路徑，回應格式完整且確實為空 → 寫標記、靜音、三則。"""
+    vu = _trip_at_600s(world)
+    world.user_state_override = {"assetPositions": [], "marginSummary": {"accountValue": "0.0"}}
+    world.orders_override = []
+    assert world.run().tripped is True
+    assert world.flat_mark_path.exists()
+    unauth = _expire_and_run_days(world, vu)
+    assert len(unauth) == 3 and all("第" in r[2] and "／3 則" in r[2] for r in unauth)
+
+
+def test_u8_ah_malformed_then_wellformed_marks_only_from_the_wellformed_round(world):
+    vu = _trip_at_600s(world)
+    world.user_state_override = {"error": "Could not parse JSON"}
+    world.run()
+    assert not world.flat_mark_path.exists()
+    world.user_state_override = _UNSET                    # 交易所恢復：假交易所的真實狀態（已清空）
+    world.now += 60
+    world.run()
+    assert world.flat_mark_path.exists()
+    assert len(_expire_and_run_days(world, vu)) == 3
+
+
+def test_u8_aj_confirm_never_calls_get_positions_or_get_open_orders(world):
+    """(aj) 確認路徑只呼叫 `account_is_flat`：平倉當下 wind_down 讀部位 1 次、trip 讀掛單 1 次，
+    確認那一輪 get_positions／get_open_orders 都沒有增加；`account_is_flat` 恰好 1 次。"""
+    _trip_at_600s(world)
+    world.adapter.calls["get_positions"].clear()
+    world.adapter.calls["get_open_orders"].clear()
+    world.run()
+    assert world.flat_mark_path.exists()
+    assert len(world.adapter.calls["account_is_flat"]) == 1
+    assert len(world.adapter.calls["get_positions"]) == 1      # 只有收尾快照那一次（確認沒有再讀）
+    base_orders = len(world.adapter.calls["get_open_orders"])
+    world.now += 60
+    world.run()
+    assert len(world.adapter.calls["get_positions"]) == 1
+    assert len(world.adapter.calls["get_open_orders"]) == base_orders
+
+
+class _FlatStub:
+    """只有 `account_is_flat` 可用；交易路徑上的讀取一碰就炸。"""
+
+    def __init__(self, result):
+        self.result = result
+        self.n = 0
+
+    def account_is_flat(self, address):
+        self.n += 1
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+    def get_positions(self, address):
+        raise AssertionError("確認路徑不得呼叫 get_positions")
+
+
+class _ExStub:
+    my_address = "0xme"
+
+    def get_open_orders(self):
+        raise AssertionError("確認路徑不得呼叫 ex.get_open_orders")
+
+
+@pytest.mark.parametrize("result,expect_mark", [
+    (True, True), (False, False), (ValueError("assetPositions"), False),
+    (ConnectionResetError("x"), False), (None, False), ("yes", False),
+], ids=["true", "false", "valueerror", "connreset", "none", "truthy_non_bool"])
+def test_u8_aj_confirm_function_uses_only_account_is_flat(world, result, expect_mark):
+    """(aj) 直接呼叫：pending 時恰好呼叫 account_is_flat 1 次；只有回 `True` 才寫標記，
+    例外（讀不到）、False、非 bool 的怪值都不寫、也不 raise。"""
+    world.list_agents(world.active, vu_ms=world.vu_ms(86400))
+    world.start()
+    _write_lock(world, reason="agent_expiry")
+    stub = _FlatStub(result)
+    rc.confirm_expiry_lock_flat(stub, _ExStub(), world.state_root)
+    assert stub.n == 1
+    assert world.flat_mark_path.exists() is expect_mark
+
+
+def test_u8_aj_confirm_function_zero_account_is_flat_calls_when_not_pending(world):
+    """(aj) 非 pending（沒鎖／別種鎖／未完成／已確認）：`account_is_flat` 零次呼叫。"""
+    world.list_agents(world.active, vu_ms=world.vu_ms(86400))
+    world.start()
+    stub = _FlatStub(True)
+    rc.confirm_expiry_lock_flat(stub, _ExStub(), world.state_root)                  # 沒鎖
+    _write_lock(world, reason="drawdown")
+    rc.confirm_expiry_lock_flat(stub, _ExStub(), world.state_root)                  # 別種鎖
+    _write_lock(world, reason="agent_expiry", phase="flatten_in_progress")
+    rc.confirm_expiry_lock_flat(stub, _ExStub(), world.state_root)                  # 未完成
+    assert stub.n == 0 and not world.flat_mark_path.exists()
+    _write_lock(world, reason="agent_expiry")
+    rc.confirm_expiry_lock_flat(stub, _ExStub(), world.state_root)                  # pending → 1 次、寫標記
+    assert stub.n == 1 and world.flat_mark_path.exists()
+    rc.confirm_expiry_lock_flat(stub, _ExStub(), world.state_root)                  # 已確認 → 不再讀
+    assert stub.n == 1
+
+
+def test_u8_aj_base_adapter_default_account_is_flat_raises_so_caller_stays_loud(world):
+    """ExchangeAdapter 的預設 `account_is_flat` 是 raise NotImplementedError（非 abstract）：
+    沒實作它的替身永遠拿不到「已清空」，確認函式吞掉例外、不寫標記、不 raise。"""
+    from spark.exchange.base import ExchangeAdapter
+    assert "account_is_flat" not in ExchangeAdapter.__abstractmethods__
+    with pytest.raises(NotImplementedError):
+        ExchangeAdapter.account_is_flat(None, "0xme")
+    world.list_agents(world.active, vu_ms=world.vu_ms(86400))
+    world.start()
+    _write_lock(world, reason="agent_expiry")
+    no_impl = SimpleNamespace(account_is_flat=lambda a: ExchangeAdapter.account_is_flat(None, a))
+    rc.confirm_expiry_lock_flat(no_impl, _ExStub(), world.state_root)
+    assert not world.flat_mark_path.exists()

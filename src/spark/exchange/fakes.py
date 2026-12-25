@@ -178,6 +178,10 @@ class FakeAdapter(ExchangeAdapter):
         self.calls["get_positions"].append({"address": address})
         return list(self._positions)
 
+    def account_is_flat(self, address: str) -> bool:
+        self.calls["account_is_flat"].append({"address": address})
+        return not any(p.szi != 0 for p in self._positions) and not self._open_orders
+
     def get_account_state(self, address: str) -> AccountSnapshot:
         self.calls["get_account_state"].append({"address": address})
         return self._account_states.get(address.lower(), self._account)

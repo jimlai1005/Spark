@@ -875,7 +875,7 @@ def test_u8_h_locked_alert_three_days_then_silence(env):
     assert len(texts) == 3 == EXPIRY_LOCK_ALERT_MAX
     for i, t in enumerate(texts, start=1):
         assert "已自動平倉" in t and f"第 {i}／3 則" in t
-        assert "已確認帳戶無部位、無掛單" in t         # R25：文字明說這是交易所讀到的事實
+        assert "已向交易所確認無永續部位、無掛單" in t         # R25：文字明說這是交易所讀到的事實
         assert "無人管理" not in t
         assert "不需人工處理" in t and USER in t and X in t
         assert "殘留暴險" not in t
@@ -1002,7 +1002,7 @@ def test_u8_o_residual_flag_no_longer_changes_text_it_is_the_same_nth_of_three_a
     w.tick()
     text = _unauth_texts(env)[0]
     assert "殘留暴險" not in text and "第 1／3 則，每天一則" in text
-    assert "已確認帳戶無部位、無掛單" in text
+    assert "已向交易所確認無永續部位、無掛單" in text
 
 
 # ══ plan 2026-12-24 Task 11-fix2（R25）══════════════════════════════════════════════════

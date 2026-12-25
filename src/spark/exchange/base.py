@@ -228,6 +228,14 @@ class ExchangeAdapter(ABC):
     def get_open_orders(self, address: str) -> list[OpenOrder]: ...
     @abstractmethod
     def get_positions(self, address: str) -> list[Position]: ...
+    def account_is_flat(self, address: str) -> bool:
+        """預設永續帳本「無部位且無掛單」的嚴格確認（plan 2026-12-24 R27）——**唯讀**。
+
+        回應形狀不是預期的帳戶資料（缺欄位、非 dict／list、`szi` 非數字…）→ raise ValueError，
+        **絕不回 True**（讀不到 ≠ 沒部位）。非 abstract、預設 raise：既有測試替身不必實作；
+        呼叫端把例外當成「未確認」＝維持大聲。
+        """
+        raise NotImplementedError
     @abstractmethod
     def get_account_state(self, address: str) -> AccountSnapshot: ...
     @abstractmethod
