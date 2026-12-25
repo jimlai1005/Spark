@@ -582,7 +582,8 @@ def test_corrupt_state_file_treated_as_fresh(env, content):
     assert v.status == "authorized"
     assert [r[3] for r in env.levels("warn")] == ["agent_expiring_14"]
     st = json.loads(env.state_path.read_text())   # 已被重寫為合法狀態
-    assert set(st) == {"valid_until_ms", "sent", "unauthorized_alerted_at_s", "unknown_streak"}
+    assert set(st) == {"valid_until_ms", "sent", "unauthorized_alerted_at_s", "unknown_streak",
+                       "unauthorized_alert_count"}   # U8（2026-12-25）新增鍵，主線程裁決 R23
 
 
 def test_state_file_binary_garbage_bytes(env):
@@ -829,3 +830,173 @@ def test_g5_unknown_streak_and_sixth_warn_unchanged(env):
     assert env.q_calls == UNKNOWN_WARN_AFTER + 2
     warns = env.levels("warn")
     assert len(warns) == 1 and warns[0][3] == "agent_check_unknown"
+
+
+# ══ plan 2026-12-24 Task 11（U8／R22）：到期鎖定期間的「已到期」告警每天一則、最多三則 ═════════════
+#  (h) 有鎖：t0／+24h／+48h 各一則、之後不發      (i) 計數跨重啟保留
+#  (j) 授權回來後計數歸零                          (k) 沒有鎖：不設上限、文字不變
+#  (l) 舊格式狀態檔缺新鍵 → sent 保留、計數 0      (m) 發送失敗不累加
+#  (n) expiry_lock 拋例外 → 當沒有鎖、tick 不 raise  (o) residual_exposure → 文字含「殘留暴險」
+
+from spark.copytrade.agent_watch import EXPIRY_LOCK_ALERT_MAX  # noqa: E402
+
+_LOCK = {"tripped": True, "reason": "agent_expiry", "tripped_at": "x",
+         "residual_exposure": False, "resumable": False}
+
+
+def _lock_watch(env: Env, lock, notifier: Notifier | None = None) -> AgentWatch:
+    """與 `Env.watch` 同一組注入，多帶 `expiry_lock`（`lock` 是回 dict|None 的 callable）。"""
+    return AgentWatch(
+        user_address=USER, in_use_address=env.in_use,
+        query_agents=env._query, load_active=env._load_active,
+        load_staged=env._load_staged, key_signature=lambda: env.sig,
+        staged_mtime_s=lambda: env.staged_mtime, rebind=env._rebind,
+        notifier=notifier or env.notifier, state_path=env.state_path,
+        now_s=env.clock, expiry_lock=lock,
+    )
+
+
+def _unauth_texts(env: Env) -> list[str]:
+    return [r[2] for r in env.levels("critical") if r[3] == "agent_unauthorized"]
+
+
+def _day(env: Env, w: AgentWatch) -> None:
+    env.clock.advance(UNAUTHORIZED_REALERT_S)
+    w.tick(force=True)
+
+
+def test_u8_h_locked_alert_three_days_then_silence(env):
+    env.agents = []                                   # 授權不在鏈上
+    w = _lock_watch(env, lambda: dict(_LOCK))
+    w.tick()
+    _day(env, w)
+    _day(env, w)
+    texts = _unauth_texts(env)
+    assert len(texts) == 3 == EXPIRY_LOCK_ALERT_MAX
+    for i, t in enumerate(texts, start=1):
+        assert "已自動平倉" in t and f"第 {i}／3 則" in t
+        assert "無人管理" not in t
+        assert "不需人工處理" in t and USER in t and X in t
+        assert "殘留暴險" not in t
+    for _ in range(2):                                # +72h、+96h
+        _day(env, w)
+    assert len(_unauth_texts(env)) == 3
+    # 發出去的等級與 dedup_key 沿用既有
+    assert all(r[0] == "critical" and r[1] == "agent" and r[3] == "agent_unauthorized"
+               for r in env.notifier.records)
+
+
+def test_u8_h_cap_does_not_fire_inside_the_24h_window(env):
+    env.agents = []
+    w = _lock_watch(env, lambda: dict(_LOCK))
+    w.tick()
+    env.clock.advance(UNAUTHORIZED_REALERT_S - 1)
+    w.tick(force=True)
+    assert len(_unauth_texts(env)) == 1               # 24h 內不重發
+
+
+def test_u8_i_count_survives_restart(env):
+    env.agents = []
+    w = _lock_watch(env, lambda: dict(_LOCK))
+    w.tick()
+    _day(env, w)
+    _day(env, w)
+    assert len(_unauth_texts(env)) == 3
+    w2 = _lock_watch(env, lambda: dict(_LOCK))        # 新進程、同狀態檔
+    assert json.loads(env.state_path.read_text())["unauthorized_alert_count"] == 3
+    _day(env, w2)
+    _day(env, w2)
+    assert len(_unauth_texts(env)) == 3               # 第 4 則仍不發
+
+
+def test_u8_j_authorized_resets_count_then_next_expiry_starts_at_one(env):
+    env.agents = []
+    w = _lock_watch(env, lambda: dict(_LOCK))
+    w.tick()
+    _day(env, w)
+    assert len(_unauth_texts(env)) == 2
+    env.agents = [ap(X, NOW_MS + 100 * DAY_MS + 5 * UNAUTHORIZED_REALERT_S * 1000)]   # 續簽回來
+    env.clock.advance(CHECK_INTERVAL_S)
+    w.tick(force=True)
+    assert json.loads(env.state_path.read_text())["unauthorized_alert_count"] == 0
+    env.agents = []                                   # 下一次到期
+    env.clock.advance(CHECK_INTERVAL_S)
+    w.tick(force=True)
+    texts = _unauth_texts(env)
+    assert len(texts) == 3 and "第 1／3 則" in texts[-1]
+
+
+def test_u8_k_no_lock_keeps_unlimited_daily_realert_with_original_text(env):
+    env.agents = []
+    w = _lock_watch(env, lambda: None)
+    w.tick()
+    for _ in range(4):                                # 共 5 則，超過 3
+        _day(env, w)
+    texts = _unauth_texts(env)
+    assert len(texts) == 5
+    for t in texts:
+        assert t == (f"代理授權不在鏈上：錢包 {USER}，使用中的代理 {X}。"
+                     "引擎無法下單，既有部位無人管理；請錢包主人到儀表板按重新授權。")
+    # 預設參數（不傳 expiry_lock）行為相同
+    assert json.loads(env.state_path.read_text())["unauthorized_alert_count"] == 5
+
+
+def test_u8_l_old_format_state_file_keeps_sent_and_counts_zero(env):
+    env.state_path.parent.mkdir(parents=True)
+    env.state_path.write_text(json.dumps({
+        "valid_until_ms": NOW_MS + 5 * DAY_MS, "sent": [14, 7],
+        "unauthorized_alerted_at_s": NOW_S - 100.0, "unknown_streak": 2}))
+    w = env.watch()
+    assert w._state.sent == frozenset({14, 7})
+    assert w._state.valid_until_ms == NOW_MS + 5 * DAY_MS
+    assert w._state.unauthorized_alerted_at_s == NOW_S - 100.0
+    assert w._state.unknown_streak == 2
+    assert w._state.unauthorized_alert_count == 0
+
+
+@pytest.mark.parametrize("bad", ["3", -1, 1.5, True, None, [1]])
+def test_u8_l_bad_count_value_is_corrupt_state_fresh(env, bad):
+    env.state_path.parent.mkdir(parents=True)
+    env.state_path.write_text(json.dumps({
+        "valid_until_ms": 1, "sent": [14], "unauthorized_alerted_at_s": None,
+        "unknown_streak": 0, "unauthorized_alert_count": bad}))
+    w = env.watch()
+    assert w._state.sent == frozenset() and w._state.unauthorized_alert_count == 0
+
+
+def test_u8_m_failed_delivery_does_not_count_or_advance_clock(env):
+    env.agents = []
+    n = _FlakyNotifier(fail_first=1)
+    w = _lock_watch(env, lambda: dict(_LOCK), notifier=n)
+    w.tick()
+    assert len(n.records) == 1                        # 第一次回 False
+    assert w._state.unauthorized_alert_count == 0
+    assert w._state.unauthorized_alerted_at_s is None
+    env.clock.advance(CHECK_INTERVAL_S)
+    w.tick(force=True)
+    assert len(n.records) == 2                        # 下一輪就重送
+    assert "第 1／3 則" in n.records[1][2]            # 失敗那次沒佔掉序號
+    assert w._state.unauthorized_alert_count == 1
+
+
+def test_u8_n_expiry_lock_raising_is_treated_as_no_lock(env):
+    env.agents = []
+
+    def _boom():
+        raise OSError("disk")
+
+    w = _lock_watch(env, _boom)
+    w.tick()                                          # 不 raise
+    for _ in range(4):
+        _day(env, w)
+    texts = _unauth_texts(env)
+    assert len(texts) == 5                            # 沒有上限
+    assert all("既有部位無人管理" in t for t in texts)
+
+
+def test_u8_o_residual_exposure_adds_warning_line(env):
+    env.agents = []
+    w = _lock_watch(env, lambda: {**_LOCK, "residual_exposure": True})
+    w.tick()
+    text = _unauth_texts(env)[0]
+    assert "殘留暴險" in text and "第 1／3 則" in text

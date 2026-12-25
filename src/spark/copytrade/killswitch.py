@@ -262,6 +262,18 @@ def halt_status(root: Path) -> dict | None:
             "resumable": rearm_allowed_for(reason, manual=True)}
 
 
+def agent_expiry_lock(root: Path) -> dict | None:
+    """目前的鎖是 `agent_expiry`（代理授權到期前自動平倉）→ 回 `halt_status` 的 dict，否則 None。
+
+    沒鎖、別種鎖、payload 讀不到（`halt_status` 的 `reason` 為 None）一律 None——
+    呼叫端拿 None 就走既有的一般訊息，也就是 fail 到「大聲」那一側（plan U8／R22）。
+    """
+    status = halt_status(root)
+    if status is not None and status.get("reason") == REASON_AGENT_EXPIRY:
+        return status
+    return None
+
+
 OWNER_CLOSE_ARCHIVE_RELPATH = Path("var/copytrade/owner_close_archive")
 
 
@@ -521,6 +533,11 @@ def auto_rearm_if_cooled_down(root: Path, settings: CopySettings, notifier: Noti
             f"ARM 檔的觸發時間無法解析（{arm_path}），不能證明冷靜期已過——"
             f"自動恢復不執行，需人工刪檔", "rearm_unparseable")
     tripped_at, reason, tripped_s, residual = parsed
+    # ⭐ 2026-12-25（plan U8／R22）：`agent_expiry` 的鎖不靠冷靜期解除（唯一解法是錢包主人
+    # 重新授權、引擎自動解鎖），且「到期鎖定」的通知已合成 `agent_unauthorized` 一則
+    # （每天一次、最多三則）——這裡不再每輪重發叫人去人工處理的 warn。
+    if isinstance(reason, str) and reason == REASON_AGENT_EXPIRY:
+        return False
     if not rearm_allowed_for(reason):
         return _stay(
             f"觸發原因為 `{reason or '未標示'}`，不屬於可自動恢復的風險事件"
@@ -599,6 +616,11 @@ def manual_rearm(root: Path, notifier: Notifier, *,
             f"ARM 檔的觸發時間無法解析（{arm_path}），不能證明這筆解除請求晚於"
             f"熔斷本身——自助解除不執行，需人工處理", "manual_rearm_unparseable")
     tripped_at, reason, tripped_s, residual = parsed
+    if isinstance(reason, str) and reason == REASON_AGENT_EXPIRY:
+        return _stay(
+            f"觸發原因為 `{REASON_AGENT_EXPIRY}`（代理授權到期前自動平倉）：這種鎖定無法以"
+            f"『立即恢復跟單』解除；錢包主人重新授權後會自動解除，不需人工處理",
+            f"manual_rearm_blocked:{reason}")
     if not rearm_allowed_for(reason, manual=True):
         return _stay(
             f"觸發原因為 `{reason or '未標示'}`，不屬於客戶可自助解除的風險事件"
@@ -873,7 +895,9 @@ def trip(ex: ExecutorPort, my_positions: dict[str, Position], notifier: Notifier
         f"peak={status.peak}｜撤單成功 {cancelled} 張"
         f"{'（掛單清單未知，一張未撤）' if orders_not_cancelled else ''}｜"
         f"平倉成功 {closed or '無'}｜平倉失敗 {failures or '無'}｜"
-        f"已鎖死 {arm_path}（re-arm＝人工刪此檔）"
+        f"已鎖死 {arm_path}"
+        + ("（錢包主人重新授權後自動解除，請勿手動刪檔）"
+           if reason == REASON_AGENT_EXPIRY else "（re-arm＝人工刪此檔）")
     )
     return FlattenReport(cancelled=cancelled, closed=tuple(closed),
                          failures=tuple(failures), arm_file=str(arm_path),

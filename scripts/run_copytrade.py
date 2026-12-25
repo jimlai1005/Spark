@@ -104,7 +104,8 @@ from spark.copytrade.equity import perp_equity_view, sample_coverage, update_lif
 from spark.copytrade.executor import ActionExecutor, ActionRecord, VirtualBook
 from spark.copytrade.killswitch import (ALERTS_LOG_RELPATH, REASON_AGENT_EXPIRY,
                                         REASON_LEADER_REVOKED, REASON_OWNER_CLOSE,
-                                        DrawdownStatus, announce_owner_close_history,
+                                        DrawdownStatus, agent_expiry_lock,
+                                        announce_owner_close_history,
                                         check_drawdown, count_alerts, halt_status,
                                         is_tripped, rearm_after_agent_renewal, trip)
 from spark.copytrade.loop import main_loop, run_cycle, tripped_report
@@ -351,6 +352,7 @@ def make_agent_watch(*, ks, account_id: str | None, user_addr: str, signer, adap
         staged_mtime_s=lambda: ks.staged_mtime_s(account_id),
         rebind=_rebind, notifier=notifier,
         state_path=state_root / "var" / "copytrade" / "agent_alerts.json",
+        expiry_lock=lambda: agent_expiry_lock(state_root),
         now_s=lambda: _now_s())     # 晚綁定：測試可替換 `_now_s`
 
 

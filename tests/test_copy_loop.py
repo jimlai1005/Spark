@@ -191,6 +191,48 @@ def test_owner_close_reason_mismatch_keeps_ordinary_tripped_message(tmp_path):
     assert "平倉並撤銷已完成" not in crits[0][2]
 
 
+# ── 1c. plan 2026-12-24 Task 11（U8／R22）：agent_expiry 鎖定期間不發「人工刪除」那則 ──
+def test_u8_f_agent_expiry_lock_short_circuit_is_silent_and_writes_nothing(tmp_path):
+    """(f) agent_expiry 鎖下 run_cycle 回 tripped、交易所零呼叫、沒有 dedup_key=="tripped"
+    的通知（整輪零通知）。"""
+    _owner_close_arm(tmp_path, reason="agent_expiry")
+    fa = FakeAdapter()
+    report, notifier, ex = _run(fa, tmp_path=tmp_path)
+
+    assert report.tripped is True
+    assert report.halt_engine is False
+    assert report.scale == Decimal("0")
+    assert not any(r[3] == "tripped" for r in notifier.records)
+    assert notifier.records == []
+    assert dict(fa.calls) == {}
+    assert ex.records == []
+    assert all(fa.calls[k] == [] for k in _WRITE_CALLS if k in fa.calls)
+
+
+def test_u8_g_drawdown_lock_still_sends_the_manual_rearm_critical(tmp_path):
+    """(g) 其他原因的鎖（此處 drawdown）那則 critical 仍在、文字逐字不變。"""
+    _owner_close_arm(tmp_path, reason="drawdown")
+    fa = FakeAdapter()
+    report, notifier, _ = _run(fa, tmp_path=tmp_path)
+
+    assert report.tripped is True
+    crits = [r for r in notifier.records if r[0] == "critical"]
+    assert len(crits) == 1
+    assert crits[0][1] == "killswitch" and crits[0][3] == "tripped"
+    assert crits[0][2] == (
+        f"kill switch 已 tripped（{tmp_path / 'var/copytrade/killswitch.tripped'}），"
+        f"本輪跳過所有交易動作；re-arm＝人工刪除該檔")
+
+
+def test_u8_g_unreadable_lock_still_sends_the_critical(tmp_path):
+    """讀不到鎖內容（壞檔）→ 走原本大聲的那一側。"""
+    arm = tmp_path / ARM_FILE_RELPATH
+    arm.parent.mkdir(parents=True)
+    arm.write_text("{not json")
+    _, notifier, _ = _run(FakeAdapter(), tmp_path=tmp_path)
+    assert [r[3] for r in notifier.records if r[0] == "critical"] == ["tripped"]
+
+
 # ── 2. breach → flatten_on_breach=True 時呼叫 trip ────────────────────
 def test_breach_with_flatten_calls_trip(tmp_path, monkeypatch):
     calls = []

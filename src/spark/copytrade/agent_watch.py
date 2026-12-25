@@ -37,6 +37,8 @@ UNAUTHORIZED_REALERT_S = 86_400
 UNKNOWN_WARN_AFTER = 6
 AGENT_REJECT_PHRASES = ("does not exist", "Must deposit before performing actions")   # E6
 EXPIRY_FLATTEN_LEAD_S = 900
+# plan U8／R22：`agent_expiry` 鎖存在期間，「代理授權已到期」告警每天一則、最多這麼多則。
+EXPIRY_LOCK_ALERT_MAX = 3
 
 
 @dataclass(frozen=True)
@@ -127,6 +129,7 @@ class _State:
     sent: frozenset[int] = frozenset()
     unauthorized_alerted_at_s: float | None = None
     unknown_streak: int = 0
+    unauthorized_alert_count: int = 0
 
     def to_json(self) -> dict:
         return {
@@ -134,6 +137,7 @@ class _State:
             "sent": sorted(self.sent),
             "unauthorized_alerted_at_s": self.unauthorized_alerted_at_s,
             "unknown_streak": self.unknown_streak,
+            "unauthorized_alert_count": self.unauthorized_alert_count,
         }
 
 
@@ -161,9 +165,14 @@ def _load_state(path: Path) -> _State:
             raise ValueError("unauthorized_alerted_at_s")
         if not _is_int(streak) or streak < 0:
             raise ValueError("unknown_streak")
+        # 2026-12-25（U8）：新鍵。正式機既有的狀態檔沒有它——缺鍵當 0、其餘欄位照常保留
+        # （落到「全新狀態」會清掉 `sent`、重發到期提醒）；有鍵但不是非負整數才算壞檔。
+        count = raw.get("unauthorized_alert_count", 0)
+        if not _is_int(count) or count < 0:
+            raise ValueError("unauthorized_alert_count")
         return _State(valid_until_ms=vu, sent=frozenset(sent),
                       unauthorized_alerted_at_s=None if alerted is None else float(alerted),
-                      unknown_streak=streak)
+                      unknown_streak=streak, unauthorized_alert_count=count)
     except Exception as e:  # noqa: BLE001 —— 狀態檔壞掉只影響告警去重，不得影響引擎
         logger.warning("agent_watch 狀態檔讀取失敗（%s）: %s，當作全新狀態", path, type(e).__name__)
         return _State()
@@ -201,7 +210,8 @@ class AgentWatch:
                  staged_mtime_s: Callable[[], float | None],
                  rebind: Callable[[object], None],
                  notifier: Notifier, state_path: Path,
-                 now_s: Callable[[], float] = time.time):
+                 now_s: Callable[[], float] = time.time,
+                 expiry_lock: Callable[[], dict | None] = lambda: None):
         self._user = user_address
         self._in_use = in_use_address.lower()
         self._query_agents = query_agents
@@ -213,6 +223,7 @@ class AgentWatch:
         self._notifier = notifier
         self._state_path = state_path
         self._now_s = now_s
+        self._expiry_lock = expiry_lock
         self._state = _load_state(state_path)
         self._persisted: dict | None = self._state.to_json()
         self._last_check_s: float | None = None
@@ -363,6 +374,7 @@ class AgentWatch:
     def _on_authorized(self, view: AgentView, now_s: float, now_ms: int) -> None:
         st = self._state
         st.unauthorized_alerted_at_s = None
+        st.unauthorized_alert_count = 0
         vu = view.valid_until_ms
         if st.valid_until_ms != vu:
             st.valid_until_ms = vu
@@ -386,15 +398,29 @@ class AgentWatch:
 
     def _on_unauthorized(self, view: AgentView, now_s: float) -> None:
         st = self._state
+        # 讀取鎖失敗（拋例外）→ 當作沒有鎖＝走既有不設上限的路徑（fail 到「大聲」那一側）
+        lock = self._call(self._expiry_lock, "expiry_lock", None)
+        # 上限只在 `agent_expiry` 鎖存在時生效（plan R22）：沒有這個鎖而授權不在鏈上，
+        # 部位可能真的無人管理，維持每日重發、不設上限。
+        if lock is not None and st.unauthorized_alert_count >= EXPIRY_LOCK_ALERT_MAX:
+            return
         last = st.unauthorized_alerted_at_s
         # last > now_s：時鐘倒退（換機器／NTP 校正）時視為該重發，不讓告警因此長期靜默
         if last is not None and last <= now_s and now_s - last < UNAUTHORIZED_REALERT_S:
             return
-        delivered = self._notify(
-            "critical",
-            f"代理授權不在鏈上：錢包 {self._user}，使用中的代理 {view.address}。"
-            "引擎無法下單，既有部位無人管理；請錢包主人到儀表板按重新授權。",
-            "agent_unauthorized")
-        # 發送失敗不更新時鐘：下一次查核會重送（T4-fix1）
+        if lock is None:
+            text = (f"代理授權不在鏈上：錢包 {self._user}，使用中的代理 {view.address}。"
+                    "引擎無法下單，既有部位無人管理；請錢包主人到儀表板按重新授權。")
+        else:
+            n = st.unauthorized_alert_count + 1     # 這一則送出後的計數
+            text = (f"代理授權已到期：錢包 {self._user}，使用中的代理 {view.address}。"
+                    "到期前已自動平倉並停止跟單；"
+                    "錢包主人到儀表板按重新授權後會自動恢復，不需人工處理（請勿手動刪除鎖定檔）。"
+                    + ("⚠️ 自動平倉時有殘留暴險（部位未平乾淨或掛單未撤），請確認帳戶。"
+                       if lock.get("residual_exposure") else "")
+                    + f"（第 {n}／{EXPIRY_LOCK_ALERT_MAX} 則，每天一則）")
+        delivered = self._notify("critical", text, "agent_unauthorized")
+        # 發送失敗不更新時鐘、不累加：下一次查核會重送（T4-fix1）
         if delivered:
             st.unauthorized_alerted_at_s = now_s
+            st.unauthorized_alert_count += 1

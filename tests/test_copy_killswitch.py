@@ -22,6 +22,7 @@ from spark.copytrade.killswitch import (
     OWNER_CLOSE_ARCHIVE_RELPATH,
     CloseAction,
     DrawdownStatus,
+    agent_expiry_lock,
     announce_owner_close_history,
     archive_owner_close,
     auto_rearm_if_cooled_down,
@@ -1236,3 +1237,114 @@ def test_total_drawdown_manual_rearm_stays_locked_when_peak_cannot_be_cleared(tm
     n = RecordingNotifier()
     assert manual_rearm(tmp_path, n, requested_at_iso=_hours_ago(0)[0]) is False
     assert arm.exists()
+
+
+# ══ plan 2026-12-24 Task 11（U8／R22）：到期鎖定期間的訊息不再叫人「人工處理」══════════════
+
+def test_u8_a_agent_expiry_lock_auto_rearm_is_silent_even_after_cooldown(tmp_path):
+    """(a) agent_expiry 鎖下 auto_rearm 回 False、notifier 零筆（含冷靜期早已過的時間點）。"""
+    at, now = _hours_ago(999)
+    arm = _arm(tmp_path, tripped_at=at, reason="agent_expiry")
+    before = arm.read_bytes()
+    n = RecordingNotifier()
+    assert auto_rearm_if_cooled_down(tmp_path, _settings(risk_cooldown_hours=Decimal("12")),
+                                     n, now_s=now) is False
+    assert n.records == []
+    assert arm.exists() and arm.read_bytes() == before
+    # 冷靜期內也一樣安靜
+    at2, now2 = _hours_ago(0.1)
+    _arm(tmp_path, tripped_at=at2, reason="agent_expiry")
+    assert auto_rearm_if_cooled_down(tmp_path, _settings(), n, now_s=now2) is False
+    assert n.records == []
+
+
+def test_u8_b_leader_revoked_still_warns_with_original_text(tmp_path):
+    """(b) 其他不可自動恢復的 reason 仍發原本那則 warn（文字與 dedup_key 逐字不變）。"""
+    at, now = _hours_ago(999)
+    _arm(tmp_path, tripped_at=at, reason="leader_revoked")
+    n = RecordingNotifier()
+    assert auto_rearm_if_cooled_down(tmp_path, _settings(), n, now_s=now) is False
+    assert len(n.records) == 1
+    level, cat, text, key = n.records[0]
+    assert (level, cat, key) == ("warn", "killswitch", "rearm_blocked:leader_revoked")
+    assert text == ("維持鎖定：觸發原因為 `leader_revoked`，不屬於可自動恢復的風險事件"
+                    "（leader 撤銷、營運端緊急停機等只能人工處理）")
+
+
+def test_u8_c_manual_rearm_agent_expiry_text_points_to_reauthorization(tmp_path):
+    """(c) manual_rearm 在 agent_expiry 鎖下：文字指向重新授權、不含「只能人工處理」，鎖仍在。"""
+    at, _ = _hours_ago(5)
+    arm = _arm(tmp_path, tripped_at=at, reason="agent_expiry")
+    n = RecordingNotifier()
+    assert manual_rearm(tmp_path, n, requested_at_iso=_hours_ago(0)[0]) is False
+    assert arm.exists()
+    assert len(n.records) == 1
+    level, cat, text, key = n.records[0]
+    assert (level, cat, key) == ("warn", "killswitch", "manual_rearm_blocked:agent_expiry")
+    assert "重新授權後會自動解除" in text and "不需人工處理" in text
+    assert "只能人工處理" not in text
+    # 對照組：其他 reason 的拒絕訊息逐字不變
+    n2 = RecordingNotifier()
+    _arm(tmp_path, tripped_at=at, reason="leader_revoked")
+    assert manual_rearm(tmp_path, n2, requested_at_iso=_hours_ago(0)[0]) is False
+    assert n2.records == [(
+        "warn", "killswitch",
+        "維持鎖定：觸發原因為 `leader_revoked`，不屬於客戶可自助解除的風險事件"
+        "（leader 撤銷、營運端緊急停機等只能人工處理）",
+        "manual_rearm_blocked:leader_revoked")]
+
+
+def test_u8_d_trip_summary_text_depends_on_reason(tmp_path):
+    """(d) agent_expiry 的 trip 總結指向重新授權；其他 reason 仍是「re-arm＝人工刪此檔」。"""
+    n = RecordingNotifier()
+    trip(FakeExecutor(), {"ETH": _position()}, n, tmp_path, _status(), reason="agent_expiry")
+    crits = [r for r in n.records if r[0] == "critical"]
+    assert len(crits) == 1
+    assert "重新授權後自動解除" in crits[0][2] and "請勿手動刪檔" in crits[0][2]
+    assert "人工刪此檔" not in crits[0][2]
+    for reason in ("", "drawdown", "cost_breach", "leader_revoked", "owner_close"):
+        root = tmp_path / f"r_{reason or 'blank'}"
+        n2 = RecordingNotifier()
+        trip(FakeExecutor(), {"ETH": _position()}, n2, root, _status(), reason=reason)
+        crit = [r for r in n2.records if r[0] == "critical"]
+        assert len(crit) == 1
+        assert crit[0][2].endswith("（re-arm＝人工刪此檔）")
+        assert "重新授權後自動解除" not in crit[0][2]
+
+
+def test_u8_d_trip_agent_expiry_action_order_unchanged(tmp_path):
+    """trip 的動作順序（寫鎖→撤單→平倉→覆寫鎖）不因 reason 改變。"""
+    seen: list[str] = []
+
+    def _on_close():
+        seen.append("close:" + json.loads((tmp_path / ARM_FILE_RELPATH).read_text())["phase"])
+
+    ex = FakeExecutor(open_orders=[_open_order("ETH", 1)], on_close=lambda *a, **k: _on_close())
+    trip(ex, {"ETH": _position()}, RecordingNotifier(), tmp_path, _status(),
+         reason="agent_expiry")
+    assert [r[0] for r in ex.records] == ["get_open_orders", "cancel", "close"]
+    assert seen == ["close:flatten_in_progress"]          # 平倉當下鎖已在、且還是 preliminary
+    assert json.loads((tmp_path / ARM_FILE_RELPATH).read_text())["phase"] == "complete"
+
+
+def test_u8_e_agent_expiry_lock_helper(tmp_path):
+    """(e) 無鎖／別種鎖／payload 壞掉 → None；agent_expiry 鎖 → dict 且帶 residual_exposure。"""
+    assert agent_expiry_lock(tmp_path) is None
+    at, _ = _hours_ago(1)
+    _arm(tmp_path, tripped_at=at, reason="drawdown")
+    assert agent_expiry_lock(tmp_path) is None
+    arm = _arm(tmp_path, tripped_at=at, reason="")
+    assert agent_expiry_lock(tmp_path) is None
+    arm.write_text("{not json")
+    assert agent_expiry_lock(tmp_path) is None
+    arm.write_text(json.dumps({"reason": "agent_expiry"}))      # 缺 tripped_at＝讀不出來
+    assert agent_expiry_lock(tmp_path) is None
+    arm = _arm(tmp_path, tripped_at=at, reason="agent_expiry")
+    lock = agent_expiry_lock(tmp_path)
+    assert lock is not None and lock["reason"] == "agent_expiry"
+    assert lock["residual_exposure"] is False
+    payload = json.loads(arm.read_text())
+    payload["failures"] = ["ETH"]
+    arm.write_text(json.dumps(payload))
+    lock = agent_expiry_lock(tmp_path)
+    assert lock is not None and lock["residual_exposure"] is True

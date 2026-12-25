@@ -759,3 +759,35 @@ def test_g5_o_restart_inside_last_10_min_first_read_fails_flattens_on_second_cyc
     assert len(world.adapter.calls["query_agents"]) == n_queries + 1   # 沒有等 600 秒
     assert world.arm_path.exists() and world.arm()["reason"] == "agent_expiry"
     assert len(world.cancels) == 2 and len(world.closes) == 1
+
+
+# ══ plan 2026-12-24 Task 11（U8／R22）(p)：接線——到期鎖定期間只剩 agent_unauthorized 一種告警 ══════
+
+def test_u8_p_wiring_expiry_lock_period_sends_only_the_composed_daily_alert(world):
+    """真的經 `rc.main` 建出來的 AgentWatch：鎖是 agent_expiry、鏈上未授權 → 發「已自動平倉」那則，
+    整段時間沒有 dedup_key=="tripped" 與 "rearm_blocked:agent_expiry" 的記錄，且最多三則。"""
+    vu = world.vu_ms(600)
+    world.list_agents(world.active, vu_ms=vu)
+    world.start()
+    assert world.run().tripped is True                        # 剩 600 秒：平倉＋上 agent_expiry 鎖
+    assert world.arm()["reason"] == "agent_expiry"
+    assert len(world.closes) == 1
+
+    world.agents = []                                         # 到期：鏈上查不到
+    world.now = vu / 1000 + 60
+    for _ in range(5):                                        # 到期後第 0、1、2、3、4 天
+        rep = world.run()
+        assert rep.tripped is True
+        world.now += DAY_S
+
+    keys = [r[3] for r in world.notifier.records]
+    assert "tripped" not in keys
+    assert "rearm_blocked:agent_expiry" not in keys
+    assert not any(r[0] == "warn" and r[1] == "killswitch" for r in world.notifier.records)
+    unauth = [r for r in world.notifier.records if r[3] == "agent_unauthorized"]
+    assert len(unauth) == 3
+    for i, r in enumerate(unauth, start=1):
+        assert r[0] == "critical" and "已自動平倉" in r[2] and f"第 {i}／3 則" in r[2]
+        assert "無人管理" not in r[2]
+    assert world.arm_path.exists() and world.arm()["reason"] == "agent_expiry"   # 鎖仍在、沒被刪
+    assert len(world.closes) == 1                             # 沒有第二次平倉
