@@ -807,6 +807,46 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 5. `git diff 5356af9 -- src/spark/copytrade/loop.py` 為空；`orders.py`／`positions.py`／`sizing.py`／`scale_latch.py` 相對 main 零改動；`killswitch.trip` 函式本體零改動（`git diff 5356af9 -- src/spark/copytrade/killswitch.py` 不得碰到 `trip`）。
 6. 回報 `get_open_orders`（`trip` 用的那一個）是否涵蓋觸發單（止盈／止損／條件單）——只需讀程式碼回答並附 `檔案:行號`，不要為此改程式。
 
+### Task 11-fix3（@inline）：第三輪審核 C1、W1、S1——「確認清空」要有格式正確的正面證據（報告 `docs/superpowers/research/2026-12-25-agent-expiry-lock-alerts-review-round3.md`）
+
+**第三輪 C1（主線程已重現 `probes-t11r3/p1_malformed_200.py malformed`）**：交易所回 2xx 但內容不是正常資料（HTML、空 body、`{}`、`{"error": …}`）時，SDK 不拋例外，
+`HyperliquidAdapter.get_positions` 以 `state.get("assetPositions", [])` 回 `[]`；`confirm_expiry_lock_flat` 把它當成「無部位」寫下標記，之後永久靜音並發出「已確認帳戶無部位」。
+「把讀不到當成沒有」第三次出現（前兩次是把鎖檔當成帳戶現況）。
+
+**裁決 R27（實作不得更動）**——確認清空必須建立在**格式經過驗證的完整回應**上，缺任何一個預期欄位就是「讀不到」：
+
+1. `src/spark/exchange/hyperliquid.py`：`HyperliquidAdapter` 新增**唯讀**方法 `account_is_flat(self, address: str) -> bool`，嚴格解析、任何不合預期一律 `raise ValueError`（訊息不含回應全文，只寫哪個欄位不對）：
+   - `state = self._info.user_state(address)`：必須是 `dict`；`"assetPositions"` 鍵**存在**且是 `list`；`"marginSummary"` 鍵存在、是 `dict`、且含 `"accountValue"`（這是「這真的是一份帳戶狀態」的正面證據）；
+     `assetPositions` 每一項必須是 `dict`、含 `dict` 型別的 `"position"`、其 `"szi"` 可轉成 `Decimal`。
+   - `raw = self._info.frontend_open_orders(address)`：必須是 `list`；每一項必須是 `dict` 且含 `"oid"`。
+   - 回傳 `True` 若且唯若**所有** `szi == 0`（或 `assetPositions` 為空）**且**掛單清單為空；否則 `False`。多單、空單、任一個部位不為 0、任何一張掛單（含觸發單、reduce-only、母單未成交的子單）都算「還有東西」。
+   - 兩個讀取用的端點與既有 `get_positions`／`get_open_orders` 相同（同一個 dex 範圍）。**既有的 `get_positions`、`get_open_orders` 一個字都不准改**（它們在交易路徑上，改動要另案）。
+2. `src/spark/exchange/base.py`、`src/spark/exchange/fakes.py`：`ExchangeAdapter` 介面與 `FakeAdapter` 各補上 `account_is_flat`（`FakeAdapter` 依其內部的部位與掛單狀態回答）。只准加這一個方法；`tests/test_base_types.py` 的結構性斷言（不含 withdraw／transfer）若列舉方法集合，照實補上這個唯讀方法即可。
+3. `scripts/run_copytrade.py` 的 `confirm_expiry_lock_flat`：改成只呼叫 `adapter.account_is_flat(ex.my_address)`——拋任何例外 → `logger.warning`、不寫標記；回 `False` → 不寫標記；回 `True` → `mark_expiry_lock_flat`。
+   不再呼叫 `adapter.get_positions`／`ex.get_open_orders`。其餘（pending 閘門、絕不 raise、呼叫點）不變。
+4. `src/spark/copytrade/killswitch.py` 的 `mark_expiry_lock_flat`：寫入成功時 `logger.warning` 一行（刻意用 warning：本 repo 的 root logger 停在 WARNING，info 進不了 journald），
+   內容含鎖的 `tripped_at` 與「已向交易所確認無永續部位、無掛單，此後到期鎖定改為每日提醒、最多三則」。不寫 `alerts.log`（那會動到心跳的告警計數）。
+5. `src/spark/copytrade/agent_watch.py`：「已自動平倉」那則的括號文字由「（已確認帳戶無部位、無掛單）」改為「（已向交易所確認無永續部位、無掛單）」（確認範圍是預設永續帳本與掛單，不含客戶自己的現貨／其他 dex 持倉，不把話說過頭）。
+6. `src/spark/copytrade/loop.py` 零改動；`killswitch.trip` 本體、`rearm_after_agent_renewal`、`halt_status` 不動；`orders.py`／`positions.py`／`sizing.py`／`scale_latch.py` 不動。
+
+**補測試／調整測試**（`u8_` 測試與 `tests/test_agent_expiry_flatten.py` 的 world 可依 R27 調整，回報列出；其他既有測試不得改，改不過就停下來回報）：
+- (af) **用真的 `HyperliquidAdapter`＋假的 `_info`**（沿 `tests/test_hyperliquid_reads.py` 既有作法）逐一餵這些 `user_state` 回應，`account_is_flat` 都必須 **raise**：`{"error": "Could not parse JSON: <html>"}`、`{}`、`None`、`[]`、字串、
+  缺 `marginSummary`、`marginSummary` 不是 dict、缺 `accountValue`、`assetPositions` 缺鍵、`assetPositions` 是 dict／None、項目不是 dict、缺 `position`、`szi` 不是數字。
+  `frontend_open_orders` 回 `{}`、`{"error": …}`、`None`、字串、項目不是 dict、項目缺 `oid` → 都必須 raise。
+- (ag) 同上用真的 adapter：正常空帳戶（`assetPositions: []`、合法 `marginSummary`、掛單 `[]`）→ True；只有 `szi == "0.0"` 的項目 → True；
+  一個多單、一個**空單**（`szi` 為負）、兩個部位中**第二個**不為 0、**只有一張**掛單、只有一張**觸發單**（`isTrigger: true`）、只有一張 reduce-only 單 → 各自 False。
+- (ah) 端到端（經 `rc.main` 建出的 world）：有殘留部位的完成鎖＋某一輪 `account_is_flat` 所依賴的讀取回「格式不對的 2xx」（world 以真實解析路徑或等價的 raise 模擬皆可，但 (af) 必須走真的 adapter）→ 不寫標記、維持大聲；之後也不會因為這種回應而靜音。
+- (ai) `mark_expiry_lock_flat` 成功時有一筆 warning log（`caplog`），失敗與非 pending 時沒有。
+- (aj) `confirm_expiry_lock_flat` 不再呼叫 `get_positions`／`get_open_orders`（world 的呼叫計數）；非 pending 時 `account_is_flat` 零次呼叫。
+- 既有 (v)–(ae) 與 `test_04` 等若因讀取方式改變（計數的對象由 `get_positions` 變成 `account_is_flat`）而需調整，依 R26 的通則最小調整並逐條列出。
+
+**驗收**：
+1. `uv run pytest -q` 全綠（基線 4303 passed, 43 deselected）。前景跑完。
+2. `uv run ruff check src tests scripts` 乾淨。
+3. `uv run python /private/tmp/claude-501/s/080011051729/scratchpad/probes-t11r3/p1_malformed_200.py malformed`（及 `empty_body`）輸出翻轉：標記不存在、`run_cycle` 與 `auto_rearm` 有通知、6 天內 `agent_unauthorized` 多於 3 則；`ok` 模式（部位還在）維持大聲。腳本若因介面變動跑不起來，複製到 `/private/tmp/claude-501/s/080011051729/scratchpad/fix3-work/` 做最小修改並說明。
+4. 第三輪存活的四個變異的等價版（空單當清空、只剩一張掛單當清空、觸發單不算掛單、只看第一個部位——現在位置在 `account_is_flat`）全部被抓到；另做：(i) `assetPositions` 缺鍵改回預設 `[]`、(ii) 拿掉 `marginSummary` 檢查、(iii) 掛單不是 list 時當成空、(iv) `confirm_expiry_lock_flat` 把例外當成清空、(v) 拿掉成功時的 log。列出各自轉紅的測試名（還原用寫回原內容，不用 `git checkout`）。
+5. `git diff ff56eb0 -- src/spark/copytrade/loop.py` 為空；`git diff main -- src/spark/exchange/hyperliquid.py` 只有新增的方法（既有 `get_positions`／`get_open_orders` 零改動）；`orders.py`／`positions.py`／`sizing.py`／`scale_latch.py` 相對 main 零改動；沒有新增任何交易所寫入。
+
 ## 7. 殘留風險（上線後仍存在，已知並接受或待觀察）
 
 - 客戶簽完到引擎換金鑰之間最多一輪（約 60 秒）寫入會被拒；掛單不受影響（E8），下一輪對帳補上。
@@ -830,6 +870,8 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 - （第二輪觀察）到期日顯示的是 UTC 日期、沒有標時區，UTC+8 的客戶在部分時段會看到差一天（剩餘天數不受影響）。
 - （第二輪觀察）`/api/ops/health` 的列沒有投影 `agent_checked_at_s`；HL 連續多天讀不到時面板仍顯示上次狀態，只在連續 6 次失敗時發一則 warn。新鮮度要看心跳檔（RUNBOOK §5.8m 4(b)）。
 - （第二輪觀察）follower 已升級、前端還沒上線的部署窗口內若有帳號觸發 `agent_expiry`，舊前端會顯示「已完成平倉並撤銷」指引卡。部署前「先確認沒有 ≤15 分鐘到期的帳號」可避開。
+
+- **（2026-12-25 第三輪審核帶出，既有問題、本次不處理）** `HyperliquidAdapter.get_positions` 以 `state.get("assetPositions", [])` 解析：交易所回 2xx 但內容不是帳戶狀態時（SDK 對非 JSON 回 `{"error": …}` 而不拋例外）會回空清單。這個方法在**交易路徑**上（讀 follower 與 leader 的部位），假空可能被當成「沒有部位」。實際多常發生未量測。本次只在新增的確認路徑用嚴格解析（R27），沒有動交易路徑；要改需另開 plan 並重新審核。
 
 ## 8. 回報格式（每個 task）
 
@@ -866,6 +908,8 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 | 11 第一輪審核 | **1 Critical／3 Warning／2 Suggestion**（reviewer 親跑全套 4230 passed；做 13 個變異存活 9 個）；主線程親跑 `repro_f1.py`，C1 重現（鎖檔停在 `flatten_in_progress` 時三則「已自動平倉」後沉默）→ 修正中（Task 11-fix1，裁決 R24） | | 報告：`docs/superpowers/research/2026-12-25-agent-expiry-lock-alerts-review-round1.md` |
 | 11-fix1 | 完成 | `5356af9` | 全套 4265 passed, 43 deselected（主線程親跑）／ruff 乾淨／產品 diff 已讀／`repro_f1_after.py` 輸出翻轉（主線程親跑）／`loop.py`、`run_copytrade.py` 本輪零改動 |
 | 11 第二輪審核 | **1 Critical／0 Warning／1 Suggestion**；第一輪 C1、W1–W3、S1、S2 逐條確認已修（reviewer 親跑全套 4265 passed；23 個變異 20 個被抓到）；新 C1：鎖檔 complete 且無殘留旗標不代表帳戶清空（撤單失敗／部分成交／成交競態）；主線程親跑 `p1_cancel_fail.py` 兩種模式皆重現 → 修正中（Task 11-fix2，裁決 R25：改以交易所讀取為準） | | 報告：`docs/superpowers/research/2026-12-25-agent-expiry-lock-alerts-review-round2.md` |
+| 11-fix2 | 完成（R26 改一條既有測試的讀取次數斷言） | `ff56eb0` | 全套 4303 passed, 43 deselected（主線程親跑）／ruff 乾淨／產品 diff 已讀（只新增讀取、無新增寫入）／第二輪三種重現模式皆翻轉（主線程親跑）／主線程親做 12 個變異全被抓到／`loop.py` 本輪零改動 |
+| 11 第三輪審核 | **1 Critical／1 Warning／1 Suggestion**；第二輪 C1 確認已修（reviewer 親跑全套 4303 passed；新做 13 個變異）；新 C1：交易所回格式不對的 2xx 時 `get_positions` 回空清單，被當成已清空；主線程親跑 `p1_malformed_200.py malformed` 重現 → 修正中（Task 11-fix3，裁決 R27：確認路徑改用嚴格解析） | | 報告：`docs/superpowers/research/2026-12-25-agent-expiry-lock-alerts-review-round3.md` |
 
 ### 主線程裁決記錄
 
@@ -910,3 +954,4 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 - **R24（第一輪審核 C1 與觀察 O1，2026-12-25）**：靜音與三則上限只適用於「確定已平倉完成」的到期鎖。(1) `agent_expiry_lock` 加判 `phase == "complete"`，未完成／讀不到一律回 None＝全部走改動前的大聲路徑；(2) `auto_rearm_if_cooled_down` 的靜音改用同一個述詞；(3) 平倉完成但有殘留暴險時，`agent_unauthorized` 仍每天一則、**不設三則上限**、不帶「第 n／3 則」結尾。第 (3) 點比使用者的字面指示（「只出現三天」）窄：主線程的判斷是那句話針對的是已平倉、只等續簽的正常鎖定期；部位沒平乾淨而授權已失效屬於無人管理的暴險，持續提醒。**此點為主線程判斷，交付時向使用者明說，使用者可要求改回一律三則。**
 - **R25（第二輪審核 C1，2026-12-25；取代 R24 第 3 點）**：同一類錯（把鎖檔內容當成帳戶現況）在兩輪審核各出現一次，改成結構性修法——靜音與三則上限只在引擎親自向交易所讀到「無部位且無掛單」之後才生效（標記檔 `agent_expiry_flat.json`，以鎖的 `tripped_at` 綁定）；讀不到、還有東西、標記寫不進去，一律走改動前的大聲路徑。確認清空之後不再重讀：之後出現的部位是客戶自己手動開的，不是引擎留下的。R24 第 3 點（殘留旗標為真時不設上限）隨之移除：有東西沒清掉時根本不會進入靜音狀態；已確認清空時一律三則後停止，回到使用者 U8 的字面指示。已知限制：確認用的讀取與收尾用的是同一組（同一個 dex 範圍），收尾看不到的桶，確認也看不到。
 - **R26（Task 11-fix2 實作中回報，2026-12-25）**：既有測試 `tests/test_agent_expiry_flatten.py::test_04_already_tripped_never_flattens_twice` 斷言 `get_positions` 只被讀 1 次（收尾快照），與 R25 第 2 點（平倉後再讀一次確認清空）直接矛盾。裁決：(1) 測試 world 的假交易所改成平倉後真的回報無部位（Task 11-fix2 (v) 本來就要求）；(2) 該斷言改為 `== 2`，註解改成「收尾快照 1 次＋確認清空 1 次，確認後不再讀」——它同時成為「確認後不再讀」的證據。(3) 通則：`tests/test_agent_expiry_flatten.py` 內非 `u8_` 的既有測試，若斷言改變**只**因為「`confirm_expiry_lock_flat` 多出來的平倉後讀取次數」或「world 平倉後回報無部位」，可做最小調整，回報逐條列出改前改後；因其他原因變紅的一律停下來回報。「不平第二次」「不寫入」「鎖的內容」等斷言不得放寬。
+- **R27（第三輪審核 C1／W1／S1，2026-12-26）**：「確認清空」要有正面證據——新增唯讀的 `HyperliquidAdapter.account_is_flat`，對原始回應做形狀驗證（必須是含 `assetPositions` 清單與 `marginSummary.accountValue` 的帳戶狀態、掛單必須是清單），缺任何預期欄位就拋例外＝讀不到。判定（多空皆算、任一部位、任一張掛單含觸發單）集中在這一個方法，由真的 adapter＋假回應測試守住。既有 `get_positions`／`get_open_orders` 在交易路徑上，本次一個字不改；它們同樣的寬鬆解析記入 §7 另案。告警文字改為「已向交易所確認無永續部位、無掛單」（不宣稱涵蓋客戶自己的現貨或其他 dex 持倉）。寫下標記時留一行 warning log。第三輪觀察 O1（先大聲數天才確認清空時不會有「已清空」的收尾訊息）接受不改。
