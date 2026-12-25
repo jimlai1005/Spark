@@ -46,6 +46,7 @@
 | U5 | **到期前 15 分鐘自動平掉所有倉位並停止跟單**，避免授權失效後留下無人管理的部位。 |
 | U6 | 儀表板「策略狀態」卡要記載 U5，但不佔版面：用 hover／點擊才展開的提示，不整句常駐。 |
 | U7 | （審核收斂後）**同意部署、合併並 push、更新文件**（原話「看起來沒問題啊，部署上正式吧，然後幫我合併上傳git，更新文件」）。主線程據此採用結案報告中的建議與現狀：兩顆引擎（含 `0x6b3e7…c232c`）一起升級（取代 U4 的「不趕」——它現在受 U5 保護，12-27 14:30 UTC 前未續簽會自動平倉停跟）；R20、R21 兩個行為保留；到期停跟時的一行中性說明保留；`agent_expiry` 鎖期間既有 TG 訊息文字不改（仍不動 `loop.py`）。後四項使用者沒有逐項回覆，是依「看起來沒問題」沿用現狀，之後要改再另開 task。 |
+| U8 | （部署後，2026-12-25）確認 U7 沿用的三項：兩顆引擎一起升級、R20／R21 兩個按鈕行為保留、到期停跟時那一行中性說明留下。並要求**把到期鎖定期間的 Telegram 訊息改掉**：原本每 15 分鐘重複的兩則（「只能人工處理」「re-arm＝人工刪除該檔」）→ **合成一則、每天一次、只出現三天，之後不再出現**（原話「合成一則，每天一次。只出現三天就好。後面就不用再出現了。」）；審核通過後**直接部署**。此項解除 §4「不動 `loop.py`／既有熔斷路徑」的限制，範圍僅限 Task 11 列出的改動。 |
 
 ## 3. 主線程設計決定（實作不得更動；有疑義回報）
 
@@ -645,6 +646,80 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
   （chainBlocked 時仍 disabled、按切換時誤呼叫 payload、切換成功後不 refetch、`isError=false` 時誤顯示 switchChainBtn、確認中誤顯示 switchChainBtn、`chainId` 變動時不 refetch）。**不得跑 `npm run build`、不得啟動 dev server。**
 - [ ] **J6 commit**：`fix:` 一行敘述＋`Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>`；不 push。
 
+### Task 11（@inline）：到期鎖定期間的 Telegram 訊息——合成一則、每天一次、最多三則（U8）
+
+**背景**：`agent_expiry` 鎖存在時，既有熔斷路徑每 15 分鐘重發兩則講「一般熔斷怎麼恢復」的訊息，對這種鎖是錯的指引
+（正確的恢復方式是錢包主人重新授權，引擎會自動解鎖；照訊息去刪鎖檔反而會再平倉一次）：
+
+- warn：`killswitch.auto_rearm_if_cooled_down` →「維持鎖定：觸發原因為 `agent_expiry`，不屬於可自動恢復的風險事件（…只能人工處理）」
+- critical：`loop.run_cycle` 已熔斷短路 →「kill switch 已 tripped（…），本輪跳過所有交易動作；re-arm＝人工刪除該檔」
+
+另外 `killswitch.trip` 的總結告警結尾寫「（re-arm＝人工刪此檔）」，`killswitch.manual_rearm` 的拒絕訊息也寫「只能人工處理」。
+
+**使用者裁決（U8）**：合成一則、每天一次、只出現三天，之後不再出現。
+
+**設計（主線程裁決 R22，實作不得更動；有疑義回報）**：
+
+「那一則」＝既有的 `agent_unauthorized` 告警（`agent_watch._on_unauthorized`，本來就是到期後第一次發現立即發、之後每 86,400 秒重發）。
+到期鎖定期間的時間線變成：到期前 15 分鐘 `agent_expiry_flatten` 預告＋`trip` 總結（各一次，既有）→ 到期當下第 1 則 → +24h 第 2 則 → +48h 第 3 則 → 之後不再發。
+**「最多三則」只在 `agent_expiry` 鎖存在時生效**：沒有這個鎖而授權不在鏈上（`COPY_AGENT_EXPIRY_FLATTEN=false`、引擎在最後 15 分鐘沒在跑、授權被客戶在別處取代）
+＝部位可能真的無人管理，維持既有行為（每 86,400 秒重發、不設上限、文字不變）。
+
+**改動清單（只准動這些；`orders.py`、`positions.py`、`sizing.py`、`scale_latch.py` 零改動）**：
+
+1. `src/spark/copytrade/killswitch.py`
+   - 新增公開函式 `agent_expiry_lock(root: Path) -> dict | None`：`halt_status(root)` 的結果其 `reason == REASON_AGENT_EXPIRY` 時回該 dict，否則 `None`
+     （沒鎖、別種鎖、payload 讀不到 → 一律 `None`；payload 讀不到時 `halt_status` 的 `reason` 是 `None`，自然走既有的一般訊息＝fail 到「大聲」那一側）。
+   - `auto_rearm_if_cooled_down`：解析 payload 之後、`rearm_allowed_for` 判定之前，`reason == REASON_AGENT_EXPIRY` → **直接 `return False`、不發任何通知**。其他 reason 的行為與文字逐字不變。
+   - `manual_rearm`：`reason == REASON_AGENT_EXPIRY` 時 `_stay` 的文字改為
+     「觸發原因為 `agent_expiry`（代理授權到期前自動平倉）：這種鎖定無法以『立即恢復跟單』解除；錢包主人重新授權後會自動解除，不需人工處理」，
+     `dedup_key` 維持 `manual_rearm_blocked:agent_expiry`。其他 reason 逐字不變。
+   - `trip` 的總結告警：`reason == REASON_AGENT_EXPIRY` 時結尾的「（re-arm＝人工刪此檔）」改為「（錢包主人重新授權後自動解除，請勿手動刪檔）」。
+     其他 reason 逐字不變。**`trip` 的動作順序（寫鎖→撤單→平倉→覆寫鎖→告警）一行都不准動**，只改這段字串的組法。
+   - 不改 `_AUTO_REARM_REASONS`／`_MANUAL_REARM_REASONS`／`rearm_allowed_for`／`rearm_after_agent_renewal`／`halt_status`。
+2. `src/spark/copytrade/loop.py`：`run_cycle` 的已熔斷短路，在 `owner_close_terminal` 分支之後、既有 `notifier.critical(... dedup_key="tripped")` 之前加：
+   `agent_expiry_lock(root) is not None` → **不發通知**，直接 `return tripped_report()`。其他 reason 走原路徑、文字逐字不變。`loop.py` 只准有這一處改動（外加 import）。
+3. `src/spark/copytrade/agent_watch.py`
+   - 新常數 `EXPIRY_LOCK_ALERT_MAX = 3`。
+   - `_State` 新欄位 `unauthorized_alert_count: int = 0`，`to_json` 一併輸出。
+   - `_load_state`：**舊檔沒有這個鍵 → 當 0，其餘欄位照常保留**（用 `raw.get("unauthorized_alert_count", 0)`；正式機現有的狀態檔沒有這個鍵，
+     若因缺鍵落到「全新狀態」會把 `sent` 清掉、重發到期提醒）。有這個鍵但不是非負整數（含 bool）→ 沿用既有慣例 raise → 全新狀態。
+   - `AgentWatch.__init__` 新增 keyword 參數 `expiry_lock: Callable[[], dict | None] = lambda: None`。
+   - `_on_authorized`：`unauthorized_alert_count` 歸零（與 `unauthorized_alerted_at_s = None` 同處）。
+   - `_on_unauthorized`：
+     1. `lock = self._call(self._expiry_lock, "expiry_lock", None)`（絕不 raise；讀取拋例外 → 當作沒有鎖＝走既有不設上限的路徑）；
+     2. `lock is not None` 且 `unauthorized_alert_count >= EXPIRY_LOCK_ALERT_MAX` → `return`（不發、不動狀態）；
+     3. 既有的 86,400 秒間隔判斷不變；
+     4. 文字：`lock is None` → 既有文字逐字不變；`lock is not None` →
+        `f"代理授權已到期：錢包 {self._user}，使用中的代理 {view.address}。到期前已自動平倉並停止跟單；"`
+        `"錢包主人到儀表板按重新授權後會自動恢復，不需人工處理（請勿手動刪除鎖定檔）。"`
+        ＋（`lock.get("residual_exposure")` 為真時）`"⚠️ 自動平倉時有殘留暴險（部位未平乾淨或掛單未撤），請確認帳戶。"`
+        ＋`f"（第 {n}／{EXPIRY_LOCK_ALERT_MAX} 則，每天一則）"`，`n` ＝這一則送出後的計數；
+        等級 `critical`、`dedup_key` `agent_unauthorized` 不變；
+     5. 送達（`delivered` 為真）才 `unauthorized_alerted_at_s = now_s` 且 `unauthorized_alert_count += 1`（兩種文字都累加；上限只在有鎖時生效）。
+4. `scripts/run_copytrade.py`：建 `AgentWatch` 的地方多傳 `expiry_lock=lambda: agent_expiry_lock(state_root)`。只准有這一處改動（外加 import）。
+
+**測試（全離線；新測試放既有對應測試檔）**：
+
+- `killswitch`：(a) `agent_expiry` 鎖下 `auto_rearm_if_cooled_down` 回 False 且 notifier **零筆**記錄（含冷靜期已過的時間點）；(b) `leader_revoked` 鎖下仍發原本那則 warn（文字含「只能人工處理」、key `rearm_blocked:leader_revoked`）；
+  (c) `manual_rearm` 在 `agent_expiry` 鎖下的文字含「重新授權後會自動解除」、不含「只能人工處理」，鎖仍在；(d) `trip(reason=agent_expiry)` 總結含「重新授權後自動解除」、不含「人工刪此檔」；其他 reason 的總結仍含「re-arm＝人工刪此檔」；
+  (e) `agent_expiry_lock`：無鎖／別種鎖／payload 壞掉 → None；`agent_expiry` 鎖 → dict 且帶 `residual_exposure`。
+- `loop`：(f) `agent_expiry` 鎖下 `run_cycle` 回 tripped、交易所零寫入、notifier 沒有 `dedup_key == "tripped"` 的記錄；(g) `drawdown` 鎖下那則 critical 仍在、文字含「re-arm＝人工刪除該檔」。
+- `agent_watch`：(h) 有鎖：t0、t0+24h、t0+48h 各發一則（文字含「已自動平倉」「第 1／3 則」…「第 3／3 則」、不含「無人管理」），t0+72h、t0+96h 不發；
+  (i) 計數跨重啟保留（用同一個 `state_path` 新建 `AgentWatch`，第 4 則仍不發）；(j) 授權回來（`_on_authorized`）後計數歸零，下一次到期鎖重新從第 1 則開始；
+  (k) 沒有鎖：第 4、5 則照發、文字是既有的「既有部位無人管理」（逐字不變）；(l) 舊格式狀態檔（沒有新鍵、`sent` 有值）載入後 `sent` 保留、計數 0；
+  (m) 發送失敗不累加計數、不更新時鐘；(n) `expiry_lock` 拋例外 → 當作沒有鎖、`tick` 不 raise；(o) `residual_exposure` 為真時文字含「殘留暴險」。
+- `run_copytrade` 接線：(p) 真的經 `build` 出來的 `AgentWatch` 在狀態根有 `agent_expiry` 鎖、鏈上未授權時，發的是「已自動平倉」那一則；整輪沒有 `dedup_key == "tripped"` 與 `rearm_blocked:agent_expiry` 的記錄。
+
+**驗收（逐條附輸出）**：
+1. `uv run pytest -q` 全綠（基線 4205 passed, 43 deselected；只會增加）。
+2. `uv run ruff check src tests scripts` 乾淨。
+3. `git diff --stat main -- src/spark/copytrade/orders.py src/spark/copytrade/positions.py src/spark/copytrade/sizing.py src/spark/copytrade/scale_latch.py` 為空。
+4. `git diff main -- src/spark/copytrade/loop.py` 只有 import 與已熔斷短路那一處。
+5. 每一條新測試都要能抓到對應的錯：回報時列出你實際做過的變異（至少：拿掉 loop 的靜音、拿掉 auto_rearm 的靜音、上限改成不判鎖、計數不持久化、舊狀態檔缺鍵改成 raise）與各自轉紅的測試名。
+
+**文件（主線程自己做，builder 不動）**：RUNBOOK §5.8m 第 3、4(d)、8 節與附錄 B；本檔 §9。
+
 ## 7. 殘留風險（上線後仍存在，已知並接受或待觀察）
 
 - 客戶簽完到引擎換金鑰之間最多一輪（約 60 秒）寫入會被拒；掛單不受影響（E8），下一輪對帳補上。
@@ -700,6 +775,7 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 | 10 第五輪 | **0 Critical／0 Warning／1 Suggestion**（範圍 `a2e185d..74eac63`；第四輪 W-1、S-1、S-2、S-3 確認已修；reviewer 用真 wagmi＋假錢包實跑 13 支探針、做 32 個變異存活 4 個＝3 等價＋1 個實務上走不到的測試缺口）；主線程親跑 `probes5/run_probe5.sh`，S-1（R11）重現 | | 報告：`docs/superpowers/research/2026-12-24-agent-expiry-review-round5.md` |
 | 10-fix6 | 完成（主線程自行小修一行，未再送審） | 見 git log（fix） | 第五輪 S-1：`login.error` 的提示只在仍需重新連接（`needReconnect`）時顯示——拿掉修正新測試 (i2) 失敗；`probes5` R11 重跑：錢包從別的路徑連上後提示消失、續簽完成後只剩「已更新授權」／`npm test` 86 檔 965 passed／typecheck 無錯。第五輪觀察 2 記入 §7 |
 | 部署 | 完成（2026-12-24 13:37–13:45 UTC，`DEPLOYED_VERSION`＝`daa9f74`） | `daa9f74`（main＝origin/main） | 主線程親跑：部署前三查＋`diff -rq`（執行期差異全在預期清單）／有倉位下的倍率偏離評估（+1.6%、−6.0%，皆 <8%）／keysvc→API→逐顆 follower（各看三輪，皆 `no_action`、倉位與掛單不變、心跳 `agent` 與鏈上一致）→前端 `web_build_swap.sh` 結束碼 0／`filet_regression_check --http --ssh` 67/67／未驗證：真實錢包擴充套件與主網實際續簽。完整記錄：RUNBOOK 附錄 B |
+| 11 | 派工中（U8：到期鎖定期間的 TG 訊息合成一則、每天一次、最多三則；分支 `fix/agent-expiry-lock-alerts`） | | |
 
 ### 主線程裁決記錄
 
@@ -739,3 +815,4 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
   - 只有 `authorized === false` 才顯示「已到期」。
 - **R20（主線程版面檢查發現，2026-12-24）**：登入有效但瀏覽器錢包未連接時，「重新授權」按鈕原本只是反灰、沒有說明。裁決：`status === "disconnected"` 時按鈕改為「重新連接錢包」（沿用 onboarding `ReconnectGate` 的 `useWalletLogin({ connectOnly: true })`＋`WalletPicker`），連上後變回「重新授權」，不自動接著簽；頁面載入還原連線期間維持 disabled、不閃字。不加說明句、不加警示樣式。理由：授權到期的客戶最可能就是隔很久才回來、錢包上鎖的人；按不下去又沒說明等於一鍵續簽不存在。屬 plan 未涵蓋的 UI 細節、可逆，主線程裁決後於回報中交代（Task 10-fix4）。既有的其他儀表板簽名動作（設定頁、全部平倉）在同一情境的行為不在本 plan 範圍。
 - **R21（第四輪 W-1，2026-12-24）**：錢包連在 wagmi 未設定的鏈時，續簽列的按鈕改為「切換到 Arbitrum」（`useSwitchChain`），切換成功後重抓 connector client、按鈕變回「重新授權」；客戶自己在錢包切鏈也會自動恢復（監看 `chainId` 變動時重抓）。不採「繞過 wagmi client、直接在任意鏈上簽」：那條路依賴「HL 接受任意 `signatureChainId`」且與 onboarding 既有簽名路徑不同，沒有主網實證；切到 Arbitrum 再簽走的是正式機一直在用的路徑。不改 `useSignTypedData.ts`／`wagmi.ts`（onboarding 共用，超出本 plan）。同時收掉第四輪 S-1（重連失敗文案）、S-2、S-3（補測試）。
+- **R22（U8，2026-12-25）**：「合成一則」的載體選既有的 `agent_unauthorized` 告警（本來就是到期當下發、每 24 小時重發），到期鎖定期間把既有熔斷路徑的兩則重複訊息靜音，而不是另外新增第三種訊息與第二套節奏。三則上限只在 `agent_expiry` 鎖存在時生效；沒有鎖而授權不在鏈上代表部位可能真的無人管理，維持不設上限的每日重發（這不是使用者這次要改的訊息，且屬於「關鍵動作失敗要大聲」那一類）。`trip` 總結與 `manual_rearm` 拒絕訊息裡同樣的錯誤指引一併改字，動作順序與清單不動。讀不到鎖內容時一律走原本的一般訊息。
