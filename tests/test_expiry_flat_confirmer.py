@@ -11,8 +11,8 @@ import pytest
 
 import scripts.run_copytrade as rc
 from spark.copytrade.killswitch import (ARM_FILE_RELPATH, EXPIRY_FLAT_CONFIRM_MIN_GAP_S,
-                                        EXPIRY_FLAT_CONFIRM_READS, EXPIRY_FLAT_MARK_RELPATH,
-                                        agent_expiry_lock)
+                                        EXPIRY_FLAT_CONFIRM_READS, EXPIRY_FLAT_GRACE_S,
+                                        EXPIRY_FLAT_MARK_RELPATH, agent_expiry_lock)
 
 GAP = EXPIRY_FLAT_CONFIRM_MIN_GAP_S
 
@@ -82,6 +82,8 @@ def _step(confirm, clock, gap=GAP):
 
 def test_constants_are_the_plan_values():
     assert (EXPIRY_FLAT_CONFIRM_READS, EXPIRY_FLAT_CONFIRM_MIN_GAP_S) == (3, 30)
+    # 第五輪審核 S1：安靜期長度要被字面值釘住——邊界測試都用常數本身參數化，常數放大十倍也不會轉紅。
+    assert EXPIRY_FLAT_GRACE_S == 300
 
 
 def test_one_and_two_flat_reads_do_not_mark_third_does(tmp_path):
@@ -148,6 +150,26 @@ def test_second_call_inside_min_gap_neither_reads_nor_changes_streak(tmp_path):
     clock.advance(1)                           # 剛好 30 秒：讀（腳本第 2 個＝False → 歸零）
     confirm()
     assert adapter.n == 2 and confirm.streak == 0
+
+
+def test_min_gap_applies_between_every_pair_of_counted_reads(tmp_path):
+    """第五輪審核 S2：最小間隔是「距上一次計入」，不是「距第一次」——第 2、3 次之間同樣要滿 30 秒。"""
+    _write_lock(tmp_path)
+    confirm, adapter, clock = _make(tmp_path, True)
+    confirm()                                  # t0：第 1 次計入
+    clock.advance(GAP)
+    confirm()                                  # t0+30：第 2 次計入
+    assert adapter.n == 2 and confirm.streak == 2
+    clock.advance(5)
+    confirm()                                  # t0+35：距第 2 次只有 5 秒 → 不讀、不加
+    assert adapter.n == 2 and confirm.streak == 2
+    assert _mark(tmp_path) is None
+    clock.advance(GAP - 6)
+    confirm()                                  # t0+59：距第 2 次 29 秒 → 仍不讀
+    assert adapter.n == 2 and _mark(tmp_path) is None
+    clock.advance(1)
+    confirm()                                  # t0+60：滿 30 秒 → 第 3 次計入、寫標記
+    assert adapter.n == 3 and _mark(tmp_path) is not None
 
 
 def test_three_calls_squeezed_into_one_instant_never_mark(tmp_path):
