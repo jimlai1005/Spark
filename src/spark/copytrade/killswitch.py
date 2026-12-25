@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sys
 import time
 from dataclasses import dataclass, replace
@@ -262,24 +263,101 @@ def halt_status(root: Path) -> dict | None:
             "resumable": rearm_allowed_for(reason, manual=True)}
 
 
-def agent_expiry_lock(root: Path) -> dict | None:
-    """目前的鎖是「已平倉完成」的 `agent_expiry` 鎖 → 回 `halt_status` 的 dict，否則 None。
+# 「已確認帳戶清空」標記檔（R25）：引擎親自向交易所讀到「無部位且無掛單」之後才寫。
+# 內容 `{"tripped_at": <該鎖的 tripped_at 原字串>, "confirmed_at": <ISO UTC>}`；以 `tripped_at`
+# 綁定單一把鎖——上一把鎖留下的舊標記自然失效，不必刪。
+EXPIRY_FLAT_MARK_RELPATH = Path("var/copytrade/agent_expiry_flat.json")
 
-    ⭐ 只有 `reason == agent_expiry` **且** 鎖檔 `phase == "complete"` 才算（R24／審核 C1）：
-    `trip` 寫完 preliminary ARM（`phase=flatten_in_progress`、沒有 failures 鍵）後進程被終止，
-    鎖檔會停在那個狀態——部位其實還在，不能當成「已平倉、不需人工處理」而靜音。
-    `phase` 非 complete、缺鍵、鎖檔讀不到／不是 dict、別種鎖、沒鎖一律 None
+
+def _read_json_dict(path: Path) -> dict | None:
+    """讀 JSON 檔且必為 dict；讀不到／壞掉／不是 dict 一律 None（絕不 raise）。"""
+    try:
+        payload = json.loads(path.read_text())
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _complete_expiry_lock_tripped_at(root: Path) -> str | None:
+    """鎖是 `reason == agent_expiry` 且 `phase == "complete"` → 回該鎖的 `tripped_at` 原字串，否則 None。"""
+    payload = _read_json_dict(root / ARM_FILE_RELPATH)
+    if payload is None:
+        return None
+    if payload.get("reason") != REASON_AGENT_EXPIRY or payload.get("phase") != "complete":
+        return None
+    tripped_at = payload.get("tripped_at")
+    return tripped_at if isinstance(tripped_at, str) and tripped_at else None
+
+
+def _flat_mark_matches(root: Path, tripped_at: str) -> bool:
+    mark = _read_json_dict(root / EXPIRY_FLAT_MARK_RELPATH)
+    return mark is not None and mark.get("tripped_at") == tripped_at
+
+
+def expiry_flat_check_pending(root: Path) -> bool:
+    """`agent_expiry` 鎖已 `phase == "complete"`、但還沒有與該鎖 `tripped_at` 相符的「已確認清空」
+    標記 → True（呼叫端該去向交易所讀一次部位與掛單）；其餘（沒鎖、別種鎖、未完成、鎖檔讀不到、
+    已有相符標記）→ False。絕不 raise。"""
+    try:
+        tripped_at = _complete_expiry_lock_tripped_at(root)
+        return tripped_at is not None and not _flat_mark_matches(root, tripped_at)
+    except Exception:  # noqa: BLE001 —— 判不出來就當作「不 pending」；靜音另有 agent_expiry_lock 把關
+        logger.warning("expiry_flat_check_pending 判定失敗", exc_info=True)
+        return False
+
+
+def mark_expiry_lock_flat(root: Path) -> bool:
+    """引擎已向交易所讀到「無部位且無掛單」→ 寫標記檔（原子寫：tmp＋`os.replace`），回 True。
+
+    只在 `expiry_flat_check_pending(root)` 為真時才寫；非 pending 或寫檔失敗（OSError）回
+    False＋`logger.warning`，絕不 raise。**不改寫鎖檔本身。**
+    """
+    try:
+        if not expiry_flat_check_pending(root):
+            return False
+        tripped_at = _complete_expiry_lock_tripped_at(root)
+        if tripped_at is None:
+            return False
+        mark_path = root / EXPIRY_FLAT_MARK_RELPATH
+        tmp_path = mark_path.with_name(mark_path.name + ".tmp")
+        try:
+            mark_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path.write_text(json.dumps(
+                {"tripped_at": tripped_at,
+                 "confirmed_at": datetime.now(timezone.utc).isoformat()},
+                ensure_ascii=False, indent=2) + "\n")
+            os.replace(tmp_path, mark_path)
+        except OSError as e:
+            logger.warning("到期鎖清空標記寫入失敗（維持大聲路徑）: %r", e)
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+        return True
+    except Exception:  # noqa: BLE001
+        logger.warning("mark_expiry_lock_flat 失敗", exc_info=True)
+        return False
+
+
+def agent_expiry_lock(root: Path) -> dict | None:
+    """目前的鎖是「已平倉完成**且已向交易所確認帳戶清空**」的 `agent_expiry` 鎖 →
+    回 `halt_status` 的 dict，否則 None。
+
+    ⭐ 靜音只建立在交易所讀到的事實上（R25／第二輪審核 C1）：鎖檔是「我們做過什麼」的記錄，
+    不是帳戶現況——單張撤單失敗、IOC 部分成交、快照之後才成交的掛單，鎖檔都長得像乾淨完成。
+    所以除了 `reason == agent_expiry` 與 `phase == "complete"`（R24），還必須有
+    **與該鎖 `tripped_at` 相符的標記檔**（`mark_expiry_lock_flat` 在引擎讀到無部位且無掛單
+    之後寫）。標記讀不到／不是 dict／`tripped_at` 不符（上一把鎖的舊標記）→ None。
+    沒鎖、別種鎖、`phase` 非 complete／缺鍵、鎖檔讀不到／不是 dict 一律 None
     （沿用 `owner_close_terminal` 的 fail-closed 先例）；呼叫端拿 None 就走改動前的大聲路徑。
-    `phase` 另讀一次鎖檔，不動 `halt_status` 的回傳形狀（它進心跳）。
+    不動 `halt_status` 的回傳形狀（它進心跳）。
     """
     status = halt_status(root)
     if status is None or status.get("reason") != REASON_AGENT_EXPIRY:
         return None
-    try:
-        payload = json.loads((root / ARM_FILE_RELPATH).read_text())
-    except (OSError, ValueError, json.JSONDecodeError):
-        return None
-    if not isinstance(payload, dict) or payload.get("phase") != "complete":
+    tripped_at = _complete_expiry_lock_tripped_at(root)
+    if tripped_at is None or not _flat_mark_matches(root, tripped_at):
         return None
     return status
 

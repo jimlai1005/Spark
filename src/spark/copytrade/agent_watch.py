@@ -402,10 +402,10 @@ class AgentWatch:
         lock = self._call(self._expiry_lock, "expiry_lock", None)
         # 上限只在 `agent_expiry` 鎖存在時生效（plan R22）：沒有這個鎖而授權不在鏈上，
         # 部位可能真的無人管理，維持每日重發、不設上限。
-        # 有殘留暴險（R24）＝部位沒平乾淨、到期後無人管理：不設上限，每天一則到有人處理。
-        residual = bool(lock is not None and lock.get("residual_exposure"))
-        if (lock is not None and not residual
-                and st.unauthorized_alert_count >= EXPIRY_LOCK_ALERT_MAX):
+        # R25：`lock` 非 None ＝ 引擎親自向交易所讀到「無部位且無掛單」（見
+        # `killswitch.agent_expiry_lock`），所以這裡一律套三則上限；還有東西沒清掉的情況
+        # 根本拿不到 lock，走的是 lock is None 那條不設上限的路徑。
+        if lock is not None and st.unauthorized_alert_count >= EXPIRY_LOCK_ALERT_MAX:
             return
         last = st.unauthorized_alerted_at_s
         # last > now_s：時鐘倒退（換機器／NTP 校正）時視為該重發，不讓告警因此長期靜默
@@ -417,11 +417,9 @@ class AgentWatch:
         else:
             n = st.unauthorized_alert_count + 1     # 這一則送出後的計數
             text = (f"代理授權已到期：錢包 {self._user}，使用中的代理 {view.address}。"
-                    "到期前已自動平倉並停止跟單；"
+                    "到期前已自動平倉並停止跟單（已確認帳戶無部位、無掛單）；"
                     "錢包主人到儀表板按重新授權後會自動恢復，不需人工處理（請勿手動刪除鎖定檔）。"
-                    + ("⚠️ 自動平倉時有殘留暴險（部位未平乾淨或掛單未撤），請確認帳戶。"
-                       if residual else
-                       f"（第 {n}／{EXPIRY_LOCK_ALERT_MAX} 則，每天一則）"))
+                    f"（第 {n}／{EXPIRY_LOCK_ALERT_MAX} 則，每天一則）")
         delivered = self._notify("critical", text, "agent_unauthorized")
         # 發送失敗不更新時鐘、不累加：下一次查核會重送（T4-fix1）
         if delivered:

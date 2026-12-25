@@ -106,8 +106,10 @@ from spark.copytrade.killswitch import (ALERTS_LOG_RELPATH, REASON_AGENT_EXPIRY,
                                         REASON_LEADER_REVOKED, REASON_OWNER_CLOSE,
                                         DrawdownStatus, agent_expiry_lock,
                                         announce_owner_close_history,
-                                        check_drawdown, count_alerts, halt_status,
-                                        is_tripped, rearm_after_agent_renewal, trip)
+                                        check_drawdown, count_alerts,
+                                        expiry_flat_check_pending, halt_status,
+                                        is_tripped, mark_expiry_lock_flat,
+                                        rearm_after_agent_renewal, trip)
 from spark.copytrade.loop import main_loop, run_cycle, tripped_report
 from spark.copytrade.notifier import NullNotifier, Notifier, TelegramNotifier
 from spark.copytrade.orders import ReconcileState
@@ -421,6 +423,34 @@ def handle_agent_expiry(agent_view: AgentView | None, *, state_root: Path,
                 dedup_key="agent_expiry_wind_down_failed")
         except Exception:  # noqa: BLE001
             logger.exception("代理授權到期收尾失敗的告警也送不出去")
+
+
+def confirm_expiry_lock_flat(adapter, ex, state_root: Path) -> None:
+    """向交易所確認 `agent_expiry` 鎖之後帳戶真的清空，才寫「已確認清空」標記（plan R25）。絕不 raise。
+
+    ⭐ 靜音（`killswitch.agent_expiry_lock`）只建立在這裡讀到的事實上，不是鎖檔的記載：
+    鎖檔只說「我們做過什麼」，單張撤單失敗、IOC 部分成交、快照之後才成交的掛單，鎖檔都長得
+    像乾淨完成。`expiry_flat_check_pending` 為假（沒鎖、別種鎖、未完成、已確認）→ 直接 return，
+    **不做任何交易所讀取**；為真 → 讀部位與掛單（與收尾相同的兩個讀取：
+    `adapter.get_positions(ex.my_address)` 與 `ex.get_open_orders()`——`trip` 取掛單用的那一個），
+    任一讀取拋例外（讀不到 ≠ 沒部位）、有任何數量不為 0 的部位、或有任何掛單 → 不寫標記
+    （維持改動前的大聲路徑，下一輪再讀）；兩者皆空才 `mark_expiry_lock_flat`。
+    只有讀取，沒有任何交易所寫入。
+    """
+    try:
+        if not expiry_flat_check_pending(state_root):
+            return
+        try:
+            positions = adapter.get_positions(ex.my_address)
+            orders = ex.get_open_orders()
+        except Exception as e:  # noqa: BLE001 —— 讀不到 ≠ 沒部位：不寫標記
+            logger.warning("到期鎖清空確認：讀取交易所失敗，維持大聲路徑（%r）", e)
+            return
+        if any(p.szi != 0 for p in positions) or len(orders) > 0:
+            return
+        mark_expiry_lock_flat(state_root)
+    except Exception:  # noqa: BLE001 —— 跑在 cycle() 內，絕不 raise
+        logger.exception("到期鎖清空確認失敗")
 
 
 def make_heartbeat_publisher(*, account_id: str | None, state_root: Path,
@@ -893,6 +923,9 @@ def main(argv: list[str] | None = None) -> None:
                                     wind_down=expiry_wind_down,
                                     now_ms=int(_now_s() * 1000),
                                     flatten_enabled=copy_settings.agent_expiry_flatten)
+                # R25：靜音只建立在交易所讀到的事實上——鎖已完成但尚未確認清空時，
+                # 這裡讀一次部位與掛單；讀不到／還有東西就維持大聲，下一輪再讀。
+                confirm_expiry_lock_flat(adapter, ex, state_root)
             res = watch.refresh()
             if res is None:
                 # leader 已被撤銷、收尾已執行（或已大聲失敗）→ 本輪起零交易動作。

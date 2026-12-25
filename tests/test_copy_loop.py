@@ -191,11 +191,22 @@ def test_owner_close_reason_mismatch_keeps_ordinary_tripped_message(tmp_path):
     assert "平倉並撤銷已完成" not in crits[0][2]
 
 
+def _write_flat_mark_for_arm(root) -> None:
+    """R25：寫出與目前鎖 `tripped_at` 相符的「已確認清空」標記（靜音的前提）。"""
+    import json
+    from spark.copytrade.killswitch import EXPIRY_FLAT_MARK_RELPATH
+    tripped_at = json.loads((root / ARM_FILE_RELPATH).read_text())["tripped_at"]
+    m = root / EXPIRY_FLAT_MARK_RELPATH
+    m.parent.mkdir(parents=True, exist_ok=True)
+    m.write_text(json.dumps({"tripped_at": tripped_at, "confirmed_at": "2026-12-25T00:00:00+00:00"}))
+
+
 # ── 1c. plan 2026-12-24 Task 11（U8／R22）：agent_expiry 鎖定期間不發「人工刪除」那則 ──
 def test_u8_f_agent_expiry_lock_short_circuit_is_silent_and_writes_nothing(tmp_path):
     """(f) agent_expiry 鎖下 run_cycle 回 tripped、交易所零呼叫、沒有 dedup_key=="tripped"
     的通知（整輪零通知）。"""
     _owner_close_arm(tmp_path, reason="agent_expiry")        # phase 預設 complete
+    _write_flat_mark_for_arm(tmp_path)                       # R25：引擎已向交易所確認清空
     fa = FakeAdapter()
     report, notifier, ex = _run(fa, tmp_path=tmp_path)
 
@@ -262,12 +273,28 @@ def test_u8_q_unfinished_expiry_lock_still_sends_the_tripped_critical(tmp_path, 
     assert dict(fa.calls) == {} and ex.records == []
 
 
-def test_u8_r_expiry_lock_with_residual_exposure_is_still_silent_in_loop(tmp_path):
-    """(r) phase=complete、failures 非空：loop 仍靜音（殘留暴險的每日提醒由 agent_unauthorized 負責）。"""
+def test_u8_r_expiry_lock_with_residual_exposure_and_no_flat_mark_still_sends_tripped_critical(tmp_path):
+    """(r，R25 改寫) phase=complete、failures 非空、沒有「已確認清空」標記：loop 照發原本的 tripped critical。"""
     _owner_close_arm(tmp_path, reason="agent_expiry", failures=["ETH"])
-    report, notifier, ex = _run(FakeAdapter(), tmp_path=tmp_path)
+    fa = FakeAdapter()
+    report, notifier, ex = _run(fa, tmp_path=tmp_path)
     assert report.tripped is True
-    assert notifier.records == [] and ex.records == []
+    _assert_original_tripped_critical(notifier, tmp_path)
+    assert dict(fa.calls) == {} and ex.records == []
+
+
+def test_u8_aa_complete_expiry_lock_without_or_with_stale_mark_still_sends_tripped_critical(tmp_path):
+    """(aa) 鎖 complete 但沒有標記／標記是上一把鎖的（tripped_at 不符）：tripped critical 照發。"""
+    import json
+    from spark.copytrade.killswitch import EXPIRY_FLAT_MARK_RELPATH
+    _owner_close_arm(tmp_path, reason="agent_expiry")
+    _, notifier, _ = _run(FakeAdapter(), tmp_path=tmp_path)
+    _assert_original_tripped_critical(notifier, tmp_path)
+    m = tmp_path / EXPIRY_FLAT_MARK_RELPATH
+    m.parent.mkdir(parents=True, exist_ok=True)
+    m.write_text(json.dumps({"tripped_at": "2020-01-01T00:00:00+00:00", "confirmed_at": "x"}))
+    _, notifier2, _ = _run(FakeAdapter(), tmp_path=tmp_path)
+    _assert_original_tripped_critical(notifier2, tmp_path)
 
 
 @pytest.mark.parametrize("reason,phase", [

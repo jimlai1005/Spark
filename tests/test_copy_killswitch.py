@@ -19,6 +19,7 @@ from spark.copytrade.config import CopySettings
 from spark.copytrade.killswitch import (
     ALERTS_LOG_RELPATH,
     ARM_FILE_RELPATH,
+    EXPIRY_FLAT_MARK_RELPATH,
     OWNER_CLOSE_ARCHIVE_RELPATH,
     CloseAction,
     DrawdownStatus,
@@ -28,7 +29,9 @@ from spark.copytrade.killswitch import (
     auto_rearm_if_cooled_down,
     check_drawdown,
     manual_rearm,
+    mark_expiry_lock_flat,
     evaluate,
+    expiry_flat_check_pending,
     is_tripped,
     last_owner_close_s,
     owner_close_history,
@@ -1241,15 +1244,27 @@ def test_total_drawdown_manual_rearm_stays_locked_when_peak_cannot_be_cleared(tm
 
 # ══ plan 2026-12-24 Task 11（U8／R22）：到期鎖定期間的訊息不再叫人「人工處理」══════════════
 
-def _expiry_arm(root, *, tripped_at: str, phase: str | None = "complete", **extra):
-    """`agent_expiry` 鎖（R24：靜音只認 `phase == "complete"`）；`phase=None` ＝ 缺這個鍵。"""
+def _expiry_arm(root, *, tripped_at: str, phase: str | None = "complete",
+                flat: bool = True, **extra):
+    """`agent_expiry` 鎖（R24：靜音只認 `phase == "complete"`）；`phase=None` ＝ 缺這個鍵。
+    `flat=True`（預設）＝同時寫出與該鎖 `tripped_at` 相符的「已確認清空」標記檔（R25：
+    靜音只建立在引擎向交易所讀到的事實上）；`flat=False` ＝ 只有鎖、沒有標記。"""
     p = _arm(root, tripped_at=tripped_at, reason="agent_expiry")
     payload = json.loads(p.read_text())
     if phase is not None:
         payload["phase"] = phase
     payload.update(extra)
     p.write_text(json.dumps(payload))
+    if flat:
+        _write_flat_mark(root, tripped_at)
     return p
+
+
+def _write_flat_mark(root, tripped_at: str) -> None:
+    m = root / EXPIRY_FLAT_MARK_RELPATH
+    m.parent.mkdir(parents=True, exist_ok=True)
+    m.write_text(json.dumps({"tripped_at": tripped_at,
+                             "confirmed_at": datetime.now(timezone.utc).isoformat()}))
 
 
 def test_u8_a_agent_expiry_lock_auto_rearm_is_silent_even_after_cooldown(tmp_path):
@@ -1402,17 +1417,18 @@ def test_u8_q_trip_interrupted_mid_flatten_leaves_lock_that_is_not_silenced(tmp_
     assert [r[3] for r in n.records] == ["rearm_blocked:agent_expiry"]
 
 
-def test_u8_r_residual_exposure_lock_is_still_silenced_in_auto_rearm(tmp_path):
-    """(r) phase=complete 且 failures 非空：`agent_expiry_lock` 回 dict、residual_exposure=True，
-    auto_rearm 仍靜音（殘留暴險的每日提醒由 agent_unauthorized 負責）。"""
+def test_u8_r_residual_exposure_lock_without_flat_mark_is_not_silenced_in_auto_rearm(tmp_path):
+    """(r，R25 改寫) phase=complete 且 failures 非空、沒有「已確認清空」標記：`agent_expiry_lock`
+    回 None，auto_rearm 發改動前那則 warn（有東西沒清掉＝維持大聲）。"""
     at, now = _hours_ago(999)
-    _expiry_arm(tmp_path, tripped_at=at, failures=["ETH"])
-    lock = agent_expiry_lock(tmp_path)
-    assert lock is not None and lock["residual_exposure"] is True
+    _expiry_arm(tmp_path, tripped_at=at, flat=False, failures=["ETH"])
+    assert agent_expiry_lock(tmp_path) is None
     n = RecordingNotifier()
     assert auto_rearm_if_cooled_down(tmp_path, _settings(risk_cooldown_hours=Decimal("12")),
                                      n, now_s=now) is False
-    assert n.records == []
+    assert n.records == [("warn", "killswitch",
+                          _ORIGINAL_BLOCKED_TEXT.format(reason="agent_expiry"),
+                          "rearm_blocked:agent_expiry")]
 
 
 def _set_phase_complete(p) -> None:
@@ -1467,3 +1483,136 @@ def test_u8_s_other_locks_are_never_silenced(tmp_path, variant):
     assert auto_rearm_if_cooled_down(tmp_path, _settings(risk_cooldown_hours=Decimal("12")),
                                      n, now_s=now) is False
     assert n.records == expected
+
+
+# ══ plan 2026-12-24 Task 11-fix2（R25）：靜音只建立在「引擎向交易所讀到清空」的標記上 ══════════════
+
+def _read_mark(root) -> dict:
+    return json.loads((root / EXPIRY_FLAT_MARK_RELPATH).read_text())
+
+
+def test_u8_aa_expiry_lock_without_mark_is_not_silenced_and_check_is_pending(tmp_path):
+    """鎖 complete、沒有標記：`agent_expiry_lock` 回 None、pending 為真、auto_rearm 發原 warn。"""
+    at, now = _hours_ago(999)
+    _expiry_arm(tmp_path, tripped_at=at, flat=False)
+    assert agent_expiry_lock(tmp_path) is None
+    assert expiry_flat_check_pending(tmp_path) is True
+    n = RecordingNotifier()
+    assert auto_rearm_if_cooled_down(tmp_path, _settings(risk_cooldown_hours=Decimal("12")),
+                                     n, now_s=now) is False
+    assert [r[3] for r in n.records] == ["rearm_blocked:agent_expiry"]
+
+
+def test_u8_aa_mark_expiry_lock_flat_writes_mark_bound_to_tripped_at_then_silences(tmp_path):
+    at, now = _hours_ago(999)
+    arm = _expiry_arm(tmp_path, tripped_at=at, flat=False)
+    arm_before = arm.read_bytes()
+    assert mark_expiry_lock_flat(tmp_path) is True
+    mark = _read_mark(tmp_path)
+    assert mark["tripped_at"] == at and datetime.fromisoformat(mark["confirmed_at"])
+    assert arm.read_bytes() == arm_before                      # 不改寫鎖檔本身
+    assert not list((tmp_path / EXPIRY_FLAT_MARK_RELPATH).parent.glob("*.tmp"))
+    assert expiry_flat_check_pending(tmp_path) is False        # 已確認 → 不再 pending
+    first = (tmp_path / EXPIRY_FLAT_MARK_RELPATH).read_bytes()
+    assert mark_expiry_lock_flat(tmp_path) is False            # 已確認 → 非 pending → 不再寫
+    assert (tmp_path / EXPIRY_FLAT_MARK_RELPATH).read_bytes() == first
+    lock = agent_expiry_lock(tmp_path)
+    assert lock is not None and lock["reason"] == "agent_expiry"
+    n = RecordingNotifier()
+    assert auto_rearm_if_cooled_down(tmp_path, _settings(risk_cooldown_hours=Decimal("12")),
+                                     n, now_s=now) is False
+    assert n.records == []
+
+
+def test_u8_aa_stale_mark_from_previous_lock_does_not_silence_until_reconfirmed(tmp_path):
+    """上一把鎖留下的舊標記（tripped_at 不同）：lock 回 None、pending 為真；重新確認後才靜音。"""
+    old_at, _ = _hours_ago(500)
+    new_at, _ = _hours_ago(2)
+    _write_flat_mark(tmp_path, old_at)
+    _expiry_arm(tmp_path, tripped_at=new_at, flat=False)
+    assert agent_expiry_lock(tmp_path) is None
+    assert expiry_flat_check_pending(tmp_path) is True
+    assert mark_expiry_lock_flat(tmp_path) is True
+    assert _read_mark(tmp_path)["tripped_at"] == new_at
+    assert agent_expiry_lock(tmp_path) is not None
+
+
+@pytest.mark.parametrize("content", ["{not json", "[1, 2]", "null", "123", "{}",
+                                     '{"tripped_at": 5}', ""])
+def test_u8_aa_corrupt_or_non_dict_mark_is_not_silenced(tmp_path, content):
+    at, _ = _hours_ago(2)
+    _expiry_arm(tmp_path, tripped_at=at, flat=False)
+    m = tmp_path / EXPIRY_FLAT_MARK_RELPATH
+    m.parent.mkdir(parents=True, exist_ok=True)
+    m.write_text(content)
+    assert agent_expiry_lock(tmp_path) is None
+    assert expiry_flat_check_pending(tmp_path) is True
+
+
+def test_u8_ab_mark_write_failure_returns_false_and_stays_loud(tmp_path, caplog):
+    """標記寫入失敗（OSError）：回 False、不 raise、維持大聲（lock 為 None）。"""
+    at, now = _hours_ago(999)
+    _expiry_arm(tmp_path, tripped_at=at, flat=False)
+    m = tmp_path / EXPIRY_FLAT_MARK_RELPATH
+    m.mkdir(parents=True)                       # 標記路徑被目錄佔住 → os.replace 失敗（OSError）
+    assert mark_expiry_lock_flat(tmp_path) is False
+    assert agent_expiry_lock(tmp_path) is None
+    assert expiry_flat_check_pending(tmp_path) is True
+    n = RecordingNotifier()
+    auto_rearm_if_cooled_down(tmp_path, _settings(risk_cooldown_hours=Decimal("12")),
+                              n, now_s=now)
+    assert [r[3] for r in n.records] == ["rearm_blocked:agent_expiry"]
+    assert any("標記寫入失敗" in r.message for r in caplog.records)
+    assert not list(m.parent.glob("*.tmp"))                    # 失敗路徑不留殘檔
+
+
+def test_u8_ab_mark_write_oserror_from_tmp_write_returns_false_and_leaves_no_tmp(
+        tmp_path, monkeypatch):
+    """寫 tmp 檔時 OSError（磁碟滿／權限）：回 False、不 raise、不留殘檔、維持大聲。"""
+    at, _ = _hours_ago(2)
+    _expiry_arm(tmp_path, tripped_at=at, flat=False)
+    real_write_text = Path.write_text
+
+    def _boom(self, *a, **k):
+        if self.name.startswith("agent_expiry_flat"):
+            raise OSError(28, "No space left on device")
+        return real_write_text(self, *a, **k)
+
+    monkeypatch.setattr(Path, "write_text", _boom)
+    assert mark_expiry_lock_flat(tmp_path) is False
+    assert not (tmp_path / EXPIRY_FLAT_MARK_RELPATH).exists()
+    assert agent_expiry_lock(tmp_path) is None
+
+
+@pytest.mark.parametrize("variant", ["no_lock", "drawdown", "leader_revoked", "unfinished",
+                                     "phaseless", "corrupt"])
+def test_u8_ac_pending_false_and_mark_refused_for_non_expiry_or_unfinished_locks(tmp_path, variant):
+    """(ac 的 killswitch 半) 沒鎖／別種鎖／未完成的 agent_expiry／壞鎖檔：pending 為假、不寫標記。"""
+    at, _ = _hours_ago(2)
+    if variant == "drawdown":
+        _arm(tmp_path, tripped_at=at, reason="drawdown")
+    elif variant == "leader_revoked":
+        p = _arm(tmp_path, tripped_at=at, reason="leader_revoked")
+        _set_phase_complete(p)
+    elif variant == "unfinished":
+        _expiry_arm(tmp_path, tripped_at=at, phase="flatten_in_progress", flat=False)
+    elif variant == "phaseless":
+        _expiry_arm(tmp_path, tripped_at=at, phase=None, flat=False)
+    elif variant == "corrupt":
+        p = tmp_path / ARM_FILE_RELPATH
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("{not json")
+    assert expiry_flat_check_pending(tmp_path) is False
+    assert mark_expiry_lock_flat(tmp_path) is False
+    assert not (tmp_path / EXPIRY_FLAT_MARK_RELPATH).exists()
+    assert agent_expiry_lock(tmp_path) is None
+
+
+def test_u8_aa_mark_survives_alongside_trip_written_lock(tmp_path):
+    """真實 trip 寫出的鎖（reason=agent_expiry、phase=complete）→ 標記可寫、之後靜音。"""
+    trip(FakeExecutor(), {"ETH": _position()}, RecordingNotifier(), tmp_path, _status(),
+         reason="agent_expiry")
+    assert agent_expiry_lock(tmp_path) is None                 # trip 之後、確認之前：大聲
+    assert expiry_flat_check_pending(tmp_path) is True
+    assert mark_expiry_lock_flat(tmp_path) is True
+    assert agent_expiry_lock(tmp_path) is not None

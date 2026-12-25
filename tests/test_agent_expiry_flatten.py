@@ -24,6 +24,7 @@
 run_cycle 在「未熔斷」時換成計數替身、在「已熔斷」時走真的 `run_cycle`（所以 report.tripped
 來自真實的 is_tripped 短路）。假時鐘＝`rc._now_s`（AgentWatch 與到期判定共用的單一時鐘）。
 """
+import dataclasses
 import json
 import time
 from decimal import Decimal
@@ -36,7 +37,8 @@ import scripts.run_copytrade as rc
 from spark.agent_authz import AgentApproval
 from spark.copytrade.agent_watch import AgentView, AgentWatch
 from spark.copytrade.config import CopySettings
-from spark.copytrade.killswitch import (ARM_FILE_RELPATH, REASON_AGENT_EXPIRY,
+from spark.copytrade.killswitch import (ARM_FILE_RELPATH, EXPIRY_FLAT_MARK_RELPATH,
+                                        REASON_AGENT_EXPIRY,
                                         auto_rearm_if_cooled_down, is_tripped,
                                         rearm_after_agent_renewal, rearm_allowed_for)
 from spark.copytrade.loop import run_cycle as real_run_cycle
@@ -51,7 +53,14 @@ DAY_S = 86400
 
 
 class _AgentAdapter(FakeAdapter):
-    """FakeAdapter＋可動態改的 extraAgents 回應（`world.agents`／`world.agents_error`）。"""
+    """FakeAdapter＋可動態改的 extraAgents 回應（`world.agents`／`world.agents_error`）。
+
+    plan 2026-12-24 Task 11-fix2（R25／R26）：假交易所**真的反映交易**——撤單成功後那張單從簿上
+    消失、reduce-only 平倉成功後部位減少（`world.close_leaves` 為平倉後殘留的口數，預設 0＝全平）。
+    失敗注入旋鈕都掛在 `world` 上：`cancel_raises`、`fill_on_cancel`（撤單時該單其實已成交，
+    產生新部位 SOL、撤單回 False）、`positions_read_error`／`orders_read_error`
+    （只在鎖已 `phase=complete` 之後才拋，不影響收尾當下的讀取）。
+    """
 
     def __init__(self, world, **kw):
         super().__init__(**kw)
@@ -62,6 +71,50 @@ class _AgentAdapter(FakeAdapter):
         if self._world.agents_error is not None:
             raise self._world.agents_error
         return list(self._world.agents)
+
+    def _lock_complete(self) -> bool:
+        try:
+            return json.loads(self._world.arm_path.read_text()).get("phase") == "complete"
+        except (OSError, ValueError):
+            return False
+
+    def cancel_order(self, agent_signer, coin, oid):
+        w = self._world
+        if w.cancel_raises:
+            super().cancel_order(agent_signer, coin, oid)
+            raise ConnectionResetError("cancel: connection reset")
+        if w.fill_on_cancel:                       # 撤單前剛好成交：回 False、簿上少一張、多一個新部位
+            super().cancel_order(agent_signer, coin, oid)
+            self._open_orders = [o for o in self._open_orders if o.oid != oid]
+            if not any(p.coin == "SOL" for p in self._positions):
+                self._positions.append(dataclasses.replace(_long_eth(), coin="SOL"))
+            return False
+        ok = super().cancel_order(agent_signer, coin, oid)
+        if ok:
+            self._open_orders = [o for o in self._open_orders if o.oid != oid]
+        return ok
+
+    def close_reduce_only(self, agent_signer, coin, is_buy, size, slippage, builder):
+        res = super().close_reduce_only(agent_signer, coin, is_buy, size, slippage, builder)
+        if res.ok:
+            left = self._world.close_leaves
+            self._positions = [
+                p if p.coin != coin else (dataclasses.replace(p, szi=left) if left else None)
+                for p in self._positions]
+            self._positions = [p for p in self._positions if p is not None]
+        return res
+
+    def get_positions(self, address):
+        res = super().get_positions(address)
+        if self._world.positions_read_error and self._lock_complete():
+            raise ConnectionResetError("get_positions: connection reset")
+        return res
+
+    def get_open_orders(self, address):
+        res = super().get_open_orders(address)
+        if self._world.orders_read_error and self._lock_complete():
+            raise ConnectionResetError("get_open_orders: connection reset")
+        return res
 
 
 def _order(oid: int) -> OpenOrder:
@@ -84,6 +137,12 @@ class _World:
         self.agents_error: Exception | None = None
         self.notifier = RecordingNotifier()
         self.reports: list = []
+        # Task 11-fix2 的失敗注入旋鈕（預設全關＝假交易所行為正常）
+        self.cancel_raises = False
+        self.fill_on_cancel = False
+        self.close_leaves = Decimal("0")
+        self.positions_read_error = False
+        self.orders_read_error = False
         self.run_cycle_calls = 0                    # 全部 run_cycle 呼叫
         self.live_cycles = 0                        # 其中「未熔斷、走到替身」的輪數
         self.state_root = tmp_path / "state"
@@ -170,6 +229,10 @@ class _World:
     @property
     def closes(self):
         return self.adapter.calls["close_reduce_only"]
+
+    @property
+    def flat_mark_path(self):
+        return self.state_root / EXPIRY_FLAT_MARK_RELPATH
 
     @property
     def arm_path(self):
@@ -268,8 +331,9 @@ def test_04_already_tripped_never_flattens_twice(world):
         rep = world.run()
         assert rep.tripped is True
         assert is_tripped(world.state_root)                   # 視窗內不得被「解鎖」刪掉
-    # ⭐ 計數恆為 1：wind_down 只跑過一次（讀部位一次、撤單 2、平倉 1）
-    assert len(world.adapter.calls["get_positions"]) == 1
+    # ⭐ wind_down 只跑過一次（撤單 2、平倉 1）；讀部位 2 次＝收尾快照 1 次＋確認清空 1 次
+    # （plan R25／R26），確認後不再讀（之後 3 輪沒有增加）。
+    assert len(world.adapter.calls["get_positions"]) == 2
     assert len(world.cancels) == 2 and len(world.closes) == 1
     assert world.arm_path.read_bytes() == arm_bytes           # 鎖檔也沒被重寫
     assert world.live_cycles == 0
@@ -832,19 +896,20 @@ def test_u8_q_wiring_unfinished_expiry_lock_stays_loud(world, phase):
         assert "已自動平倉" not in r[2] and "／3 則" not in r[2]
 
 
-def test_u8_r_wiring_residual_exposure_alerts_daily_but_loop_and_rearm_stay_silent(world):
-    """(r) phase=complete、failures 非空：agent_unauthorized 每天一則（5 天 5 則）、每則含「殘留暴險」、
-    不含「第」「／3 則」；loop 與 auto_rearm 仍靜音。"""
+def test_u8_r_wiring_residual_lock_without_flat_confirmation_stays_loud(world):
+    """(r，R25 改寫) phase=complete、failures 非空、而假交易所裡部位真的還在（引擎讀到的事實）：
+    不寫標記；loop 的 tripped critical、auto_rearm 的 warn 照發；agent_unauthorized 每天一則不設上限、
+    文字是「既有部位無人管理」。"""
     world.list_agents(world.active, vu_ms=world.vu_ms(86400))
     world.start()
     _write_lock(world, reason="agent_expiry", failures=["ETH"])
     unauth = _five_days_unauthorized(world)
     keys = [r[3] for r in world.notifier.records]
-    assert "tripped" not in keys and "rearm_blocked:agent_expiry" not in keys
+    assert "tripped" in keys
+    assert not world.flat_mark_path.exists()
     assert len(unauth) == 5
     for r in unauth:
-        assert "殘留暴險" in r[2] and "已自動平倉" in r[2]
-        assert "第" not in r[2] and "／3 則" not in r[2]
+        assert "既有部位無人管理" in r[2] and "已自動平倉" not in r[2] and "／3 則" not in r[2]
 
 
 @pytest.mark.parametrize("reason", ["leader_revoked", "drawdown"])
@@ -858,3 +923,243 @@ def test_u8_t_wiring_other_lock_does_not_cap_or_rewrite_unauthorized_alert(world
     for r in unauth:
         assert r[0] == "critical" and "既有部位無人管理" in r[2]
         assert "已自動平倉" not in r[2] and "／3 則" not in r[2]
+
+
+# ══ plan 2026-12-24 Task 11-fix2（R25）：靜音建立在引擎向交易所讀到的事實上 ═══════════════════════
+
+def _trip_at_600s(world) -> int:
+    """剩 600 秒：引擎平倉、上 agent_expiry 鎖並（若確認清空）寫標記。回傳 vu_ms。"""
+    vu = world.vu_ms(600)
+    world.list_agents(world.active, vu_ms=vu)
+    world.start()
+    return vu
+
+
+def _expire_and_run_days(world, vu_ms: int, days: int = 5):
+    """到期後（鏈上查不到）連跑 `days` 天；回 agent_unauthorized 記錄。"""
+    world.agents = []
+    world.now = vu_ms / 1000 + 60
+    for _ in range(days):
+        assert world.run().tripped is True
+        world.now += DAY_S
+    return [r for r in world.notifier.records if r[3] == "agent_unauthorized"]
+
+
+def _assert_loud(world, unauth, *, days: int = 5):
+    """改動前的大聲路徑：tripped critical 照發、agent_unauthorized 每天一則不設上限、
+    文字是「既有部位無人管理」、沒有「已自動平倉」「第 n／3 則」。"""
+    keys = [r[3] for r in world.notifier.records]
+    assert "tripped" in keys
+    assert len(unauth) == days
+    for r in unauth:
+        assert r[0] == "critical" and "既有部位無人管理" in r[2]
+        assert "已自動平倉" not in r[2] and "／3 則" not in r[2]
+    assert not world.flat_mark_path.exists()
+
+
+def test_u8_v_clean_flatten_writes_mark_same_round_then_silent_three_messages(world):
+    """(v) 平倉乾淨：同一輪就向（會反映交易的）假交易所確認清空並寫標記；之後靜音、到期後三則
+    （含「已確認帳戶無部位、無掛單」「第 n／3 則」）、第 4、5 天不發；確認後不再讀。"""
+    vu = _trip_at_600s(world)
+    assert world.run().tripped is True
+    assert len(world.closes) == 1 and world.adapter._positions == [] and world.adapter._open_orders == []
+    mark = json.loads(world.flat_mark_path.read_text())      # 同一輪就寫出
+    assert mark["tripped_at"] == world.arm()["tripped_at"]
+    n_reads = (len(world.adapter.calls["get_positions"]), len(world.adapter.calls["get_open_orders"]))
+    world.now += 30
+    world.run()
+    assert (len(world.adapter.calls["get_positions"]),
+            len(world.adapter.calls["get_open_orders"])) == n_reads    # 確認之後不再讀
+    unauth = _expire_and_run_days(world, vu)
+    keys = [r[3] for r in world.notifier.records]
+    assert "tripped" not in keys and "rearm_blocked:agent_expiry" not in keys
+    assert len(unauth) == 3
+    for i, r in enumerate(unauth, start=1):
+        assert "已確認帳戶無部位、無掛單" in r[2] and f"第 {i}／3 則" in r[2]
+        assert "無人管理" not in r[2]
+    assert len(world.closes) == 1
+
+
+@pytest.mark.parametrize("mode", ["cancel_false", "cancel_raise"])
+def test_u8_w_single_cancel_failure_never_writes_mark_and_stays_loud(world, mode):
+    """(w) 單張撤單失敗（回 False／拋例外）：簿上還有掛單 → 不寫標記、全部走大聲路徑。"""
+    vu = _trip_at_600s(world)
+    if mode == "cancel_false":
+        world.adapter._cancel_ok = False
+    else:
+        world.cancel_raises = True
+    assert world.run().tripped is True
+    assert world.arm()["phase"] == "complete" and world.arm()["failures"] == []   # 鎖檔長得像乾淨完成
+    assert len(world.adapter._open_orders) == 2                                   # 但掛單還在
+    assert not world.flat_mark_path.exists()
+    unauth = _expire_and_run_days(world, vu)
+    _assert_loud(world, unauth)
+    n = RecordingNotifier()
+    auto_rearm_if_cooled_down(world.state_root, CopySettings(), n, now_s=time.time() + 10 * DAY_S)
+    assert [r[3] for r in n.records] == ["rearm_blocked:agent_expiry"]
+
+
+def test_u8_x_partial_close_fill_never_writes_mark_and_stays_loud(world):
+    """(x) IOC 只成交一部分（平倉記為成功、部位還剩 1）：不寫標記、大聲。"""
+    vu = _trip_at_600s(world)
+    world.close_leaves = Decimal("1")
+    assert world.run().tripped is True
+    assert world.arm()["failures"] == [] and world.arm()["closed"] == ["ETH"]
+    assert [p.szi for p in world.adapter._positions] == [Decimal("1")]
+    assert not world.flat_mark_path.exists()
+    _assert_loud(world, _expire_and_run_days(world, vu))
+
+
+def test_u8_y_position_appearing_after_snapshot_never_writes_mark_and_stays_loud(world):
+    """(y) 快照之後才成交的掛單（撤單時回 False、簿上多出新部位 SOL，沒被平）：不寫標記、大聲。"""
+    vu = _trip_at_600s(world)
+    world.fill_on_cancel = True
+    assert world.run().tripped is True
+    assert [p.coin for p in world.adapter._positions] == ["SOL"]
+    assert not world.flat_mark_path.exists()
+    _assert_loud(world, _expire_and_run_days(world, vu))
+
+
+@pytest.mark.parametrize("which", ["positions_read_error", "orders_read_error"])
+def test_u8_z_read_failure_never_writes_mark_cycle_does_not_raise_then_clean_read_marks(world, which):
+    """(z) 確認時讀部位／掛單拋例外：不寫標記、cycle() 不 raise、維持大聲；之後某輪讀到清空 → 寫標記
+    → 從那一輪起靜音。"""
+    vu = _trip_at_600s(world)
+    setattr(world, which, True)
+    assert world.run().tripped is True                        # 不 raise
+    assert world.adapter._positions == [] and world.adapter._open_orders == []   # 帳戶其實清空了
+    assert not world.flat_mark_path.exists()                  # 但讀不到 ≠ 沒部位
+    world.now += 60
+    world.run()
+    keys = [r[3] for r in world.notifier.records]
+    assert "tripped" in keys                                  # 這段期間仍大聲
+    n_tripped = keys.count("tripped")
+    setattr(world, which, False)                              # 交易所恢復
+    world.now += 60
+    world.run()
+    assert world.flat_mark_path.exists()                      # 這一輪讀到清空 → 寫標記
+    world.now += 60
+    world.run()
+    world.run()
+    assert [r[3] for r in world.notifier.records].count("tripped") == n_tripped   # 之後靜音
+    unauth = _expire_and_run_days(world, vu)
+    assert len(unauth) == 3 and all("已確認帳戶無部位、無掛單" in r[2] for r in unauth)
+
+
+def test_u8_aa_wiring_stale_mark_from_previous_lock_stays_loud_while_account_not_flat(world):
+    """(aa) 上一把鎖留下的舊標記（tripped_at 不同）：不能靜音；帳戶仍有部位 → 標記不被更新、維持大聲。"""
+    world.list_agents(world.active, vu_ms=world.vu_ms(86400))
+    world.start()
+    world.flat_mark_path.parent.mkdir(parents=True, exist_ok=True)
+    stale = {"tripped_at": "2020-01-01T00:00:00+00:00", "confirmed_at": "2020-01-01T00:00:00+00:00"}
+    world.flat_mark_path.write_text(json.dumps(stale))
+    _write_lock(world, reason="agent_expiry")
+    unauth = _five_days_unauthorized(world)
+    assert "tripped" in [r[3] for r in world.notifier.records]
+    assert len(unauth) == 5 and all("既有部位無人管理" in r[2] for r in unauth)
+    assert json.loads(world.flat_mark_path.read_text()) == stale
+
+
+def test_u8_aa_wiring_stale_mark_is_replaced_once_account_is_confirmed_flat(tmp_path, monkeypatch):
+    """(aa) 同上，但帳戶真的是空的：引擎重新確認、標記換成新鎖的 tripped_at，之後才靜音。"""
+    w = _World(tmp_path, monkeypatch, positions=False, orders=0)
+    w.list_agents(w.active, vu_ms=w.vu_ms(86400))
+    w.start()
+    w.flat_mark_path.parent.mkdir(parents=True, exist_ok=True)
+    w.flat_mark_path.write_text(json.dumps({"tripped_at": "2020-01-01T00:00:00+00:00",
+                                            "confirmed_at": "x"}))
+    _write_lock(w, reason="agent_expiry")
+    w.agents_error = RuntimeError("HL info down")   # unknown：不告警、也不會因「已續簽」而解鎖
+    w.run()                                    # 這一輪引擎確認清空（標記換新）
+    w.agents_error = None
+    assert json.loads(w.flat_mark_path.read_text())["tripped_at"] == w.arm()["tripped_at"]
+    unauth = _five_days_unauthorized(w)
+    assert len(unauth) == 3 and all("第" in r[2] and "／3 則" in r[2] for r in unauth)
+
+
+def test_u8_ab_wiring_mark_write_failure_keeps_loud_then_next_round_marks(world, monkeypatch):
+    """(ab) 標記檔寫入失敗（OSError）：不 raise、維持大聲；寫得進去的下一輪才靜音。"""
+    import spark.copytrade.killswitch as ks
+    _trip_at_600s(world)
+    real_replace = ks.os.replace
+
+    def _fail(*a, **k):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(ks.os, "replace", _fail)
+    assert world.run().tripped is True
+    assert not world.flat_mark_path.exists()
+    assert "tripped" in [r[3] for r in world.notifier.records]
+    monkeypatch.setattr(ks.os, "replace", real_replace)
+    world.now += 60
+    world.run()
+    assert world.flat_mark_path.exists()
+
+
+@pytest.mark.parametrize("variant", ["no_lock", "drawdown", "leader_revoked", "unfinished"])
+def test_u8_ac_no_exchange_reads_unless_pending(world, variant):
+    """(ac) 沒有鎖、別種鎖、未完成的 agent_expiry：`confirm_expiry_lock_flat` 零次交易所讀取、不寫標記。"""
+    world.list_agents(world.active, vu_ms=world.vu_ms(86400))
+    world.start()
+    if variant == "drawdown" or variant == "leader_revoked":
+        _write_lock(world, reason=variant)
+    elif variant == "unfinished":
+        _write_lock(world, reason="agent_expiry", phase="flatten_in_progress")
+    for _ in range(3):
+        world.run()
+        world.now += 60
+    assert world.adapter.calls["get_positions"] == []
+    assert world.adapter.calls["get_open_orders"] == []
+    assert not world.flat_mark_path.exists()
+
+
+def test_u8_ac_confirm_function_directly_makes_zero_reads_when_not_pending(tmp_path):
+    """(ac) 直接呼叫：非 pending（無鎖）時 adapter／ex 的任何讀取方法都不會被碰。"""
+    class _Boom:
+        my_address = "0xme"
+        def __getattr__(self, name):
+            raise AssertionError(f"不該讀交易所：{name}")
+    rc.confirm_expiry_lock_flat(_Boom(), _Boom(), tmp_path)
+    assert not (tmp_path / EXPIRY_FLAT_MARK_RELPATH).exists()
+
+
+def test_u8_ad_new_position_after_confirmation_stays_silent_and_is_not_read(world):
+    """(ad) 已確認清空之後帳戶又出現部位（客戶手動開倉）：維持靜音、不再讀（計數器斷言）。"""
+    vu = _trip_at_600s(world)
+    world.run()
+    assert world.flat_mark_path.exists()
+    reads = (len(world.adapter.calls["get_positions"]), len(world.adapter.calls["get_open_orders"]))
+    world.adapter._positions.append(_long_eth())               # 客戶自己開的倉
+    world.adapter._open_orders.append(_order(99))
+    unauth = _expire_and_run_days(world, vu)
+    assert (len(world.adapter.calls["get_positions"]),
+            len(world.adapter.calls["get_open_orders"])) == reads
+    keys = [r[3] for r in world.notifier.records]
+    assert "tripped" not in keys and "rearm_blocked:agent_expiry" not in keys
+    assert len(unauth) == 3
+
+
+def test_u8_vii_confirm_is_called_only_after_the_first_handle_agent_expiry(world, monkeypatch):
+    """變異 (vii) 的守門：`finally` 裡那次 `handle_agent_expiry` 之後不呼叫確認。證據：在 `finally`
+    那次才觸發平倉的輪次（開頭那次不在視窗內），同一輪不寫標記；下一輪開頭才寫。"""
+    vu = world.vu_ms(900 + 5)
+    world.list_agents(world.active, vu_ms=vu)
+    world.start()
+    state = {"calls": 0}
+    real = rc.handle_agent_expiry
+
+    def _late(agent_view, **kw):
+        state["calls"] += 1
+        if state["calls"] == 1:                    # 開頭那次：還沒進視窗 → 讓它判不到（模擬 finally 才進視窗）
+            return None
+        return real(agent_view, **kw)
+
+    monkeypatch.setattr(rc, "handle_agent_expiry", _late)
+    world.now = vu / 1000 - 600                    # 其實已在視窗內，但開頭那次被我們吃掉
+    world.run()
+    assert world.arm()["reason"] == "agent_expiry" and len(world.closes) == 1   # finally 那次平倉
+    assert not world.flat_mark_path.exists()       # 同一輪 finally 之後不確認
+    monkeypatch.setattr(rc, "handle_agent_expiry", real)
+    world.now += 30
+    world.run()
+    assert world.flat_mark_path.exists()           # 下一輪開頭確認

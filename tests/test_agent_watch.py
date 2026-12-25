@@ -875,6 +875,7 @@ def test_u8_h_locked_alert_three_days_then_silence(env):
     assert len(texts) == 3 == EXPIRY_LOCK_ALERT_MAX
     for i, t in enumerate(texts, start=1):
         assert "已自動平倉" in t and f"第 {i}／3 則" in t
+        assert "已確認帳戶無部位、無掛單" in t         # R25：文字明說這是交易所讀到的事實
         assert "無人管理" not in t
         assert "不需人工處理" in t and USER in t and X in t
         assert "殘留暴險" not in t
@@ -994,35 +995,45 @@ def test_u8_n_expiry_lock_raising_is_treated_as_no_lock(env):
     assert all("既有部位無人管理" in t for t in texts)
 
 
-def test_u8_o_residual_exposure_adds_warning_line(env):
+def test_u8_o_residual_flag_no_longer_changes_text_it_is_the_same_nth_of_three_alert(env):
+    """(o，R25 改寫) 拿到 lock ＝ 引擎已讀到帳戶清空；`residual_exposure` 旗標不再有特例文字。"""
     env.agents = []
     w = _lock_watch(env, lambda: {**_LOCK, "residual_exposure": True})
     w.tick()
     text = _unauth_texts(env)[0]
-    # R24：殘留暴險＝無人管理的暴險，不帶「第 n／3 則」結尾（它不會在三則後停）
-    assert "殘留暴險" in text and "第" not in text and "／3 則" not in text
+    assert "殘留暴險" not in text and "第 1／3 則，每天一則" in text
+    assert "已確認帳戶無部位、無掛單" in text
 
 
-# ══ plan 2026-12-24 Task 11-fix1（R24）══════════════════════════════════════════════════
+# ══ plan 2026-12-24 Task 11-fix2（R25）══════════════════════════════════════════════════
 
-def test_u8_r_residual_exposure_alerts_daily_with_no_cap_and_no_nth_of_three(env):
-    """(r) 殘留暴險鎖：到期後第 1–5 天每天一則、每則含「殘留暴險」、不含「第」「／3 則」。"""
+def test_u8_ae_residual_flag_true_still_gets_three_message_cap_with_nth_of_three(env):
+    """(ae) lock 的 residual_exposure 為真也照樣三則上限、帶「第 n／3 則」、第 4、5 天不發。"""
     env.agents = []
     w = _lock_watch(env, lambda: {**_LOCK, "residual_exposure": True})
     w.tick()
     for _ in range(4):
         _day(env, w)
     texts = _unauth_texts(env)
-    assert len(texts) == 5
-    for t in texts:
-        assert "殘留暴險" in t and "已自動平倉" in t
-        assert "第" not in t and "／3 則" not in t
-        assert "無人管理" not in t
-    # 24h 內仍不重發（只是不設上限，節奏不變）
-    env.clock.advance(UNAUTHORIZED_REALERT_S - 1)
-    w.tick(force=True)
-    assert len(_unauth_texts(env)) == 5
+    assert len(texts) == 3
+    for i, t in enumerate(texts, start=1):
+        assert f"第 {i}／3 則" in t and "殘留暴險" not in t
 
+
+def test_u8_ae_residual_flag_true_with_large_preset_count_stays_silent(env):
+    """(ae，審核 S1) 狀態檔預置計數為大數（50）：有 lock（含 residual 旗標）就不發。"""
+    env.state_path.parent.mkdir(parents=True)
+    env.state_path.write_text(json.dumps({
+        "valid_until_ms": 1, "sent": [], "unauthorized_alerted_at_s": None,
+        "unknown_streak": 0, "unauthorized_alert_count": 50}))
+    env.agents = []
+    w = _lock_watch(env, lambda: {**_LOCK, "residual_exposure": True})
+    w.tick()
+    _day(env, w)
+    assert _unauth_texts(env) == []
+
+
+# ══ plan 2026-12-24 Task 11-fix1（R24）══════════════════════════════════════════════════
 
 def test_u8_r_residual_exposure_cap_applies_again_when_lock_has_no_residual(env):
     """無殘留的鎖仍是三則上限（與 residual 分支互不影響）。"""
