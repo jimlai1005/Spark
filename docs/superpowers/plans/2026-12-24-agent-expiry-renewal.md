@@ -969,6 +969,7 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 | 11 第三輪審核 | **1 Critical／1 Warning／1 Suggestion**；第二輪 C1 確認已修（reviewer 親跑全套 4303 passed；新做 13 個變異）；新 C1：交易所回格式不對的 2xx 時 `get_positions` 回空清單，被當成已清空；主線程親跑 `p1_malformed_200.py malformed` 重現 → 修正中（Task 11-fix3，裁決 R27：確認路徑改用嚴格解析） | | 報告：`docs/superpowers/research/2026-12-25-agent-expiry-lock-alerts-review-round3.md` |
 | 11-fix3 | 完成 | `10fa085` | 全套 4373 passed, 43 deselected（主線程親跑）／ruff 乾淨／產品 diff 已讀（`hyperliquid.py` 對 main 只增 45 行、0 刪除；`get_positions`／`get_open_orders` 未動）／第三輪三種重現模式（`malformed`／`empty_body`／`ok`）皆不寫標記檔、維持大聲（主線程親跑）／主線程親做 12 個變異：11 個被抓到，1 個存活屬等價變異（「回應不是 dict 時改當成空 dict」——下一道檢查因缺 `assetPositions` 照樣拋錯，行為不變）／`loop.py` 本輪零改動／主網真實回應形狀核對（唯讀公開端點）：兩個 follower 與 leader 皆回「非清空」、未用過的位址回「清空」，欄位假設成立 |
 | 11 第四輪審核 | **1 Critical／0 Warning／0 Suggestion**；前三輪 Critical／Warning 逐條確認已修（reviewer 親跑全套 4373 passed；32 個變異 29 個被抓到、2 個等價、1 個只在測試替身存活）；新 C1：`account_is_flat` 先讀部位後讀掛單，殘留掛單在兩次讀取之間成交會被判成清空；主線程親跑 `p1_read_order_race.py race` 重現、`reordered` 對照組成立 → 修正中（Task 11-fix4，裁決 R28：對調讀取順序＋跨三輪連續確認＋確認期間 300 秒安靜期） | | 報告：`docs/superpowers/research/2026-12-26-agent-expiry-lock-alerts-review-round4.md` |
+| 11-fix4 | 完成（R26 通則：`test_04` 的 `account_is_flat` 次數改為 2 並加「尚無標記」斷言） | `f27a877` | 全套 4439 passed, 43 deselected（主線程親跑）／ruff 乾淨／產品 diff 已讀（`hyperliquid.py` 對 main 只增 53 行、0 刪除；`loop.py` 只動 import 與一個判斷式；`agent_watch.py` 本輪零改動）／第四輪重現情境翻轉：不寫標記、過安靜期後 `tripped`／`rearm_blocked` 照發、6 天 6 則且不含「已向交易所確認」；第三輪三種模式仍大聲（主線程親跑 `fix4-work/` 兩支腳本）／主線程親做 18 個變異全被抓到（`mut_task11_fix4.py`）／工作樹乾淨 |
 
 ### 主線程裁決記錄
 
