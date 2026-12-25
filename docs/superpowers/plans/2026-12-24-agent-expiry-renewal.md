@@ -910,6 +910,7 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 | 11 第二輪審核 | **1 Critical／0 Warning／1 Suggestion**；第一輪 C1、W1–W3、S1、S2 逐條確認已修（reviewer 親跑全套 4265 passed；23 個變異 20 個被抓到）；新 C1：鎖檔 complete 且無殘留旗標不代表帳戶清空（撤單失敗／部分成交／成交競態）；主線程親跑 `p1_cancel_fail.py` 兩種模式皆重現 → 修正中（Task 11-fix2，裁決 R25：改以交易所讀取為準） | | 報告：`docs/superpowers/research/2026-12-25-agent-expiry-lock-alerts-review-round2.md` |
 | 11-fix2 | 完成（R26 改一條既有測試的讀取次數斷言） | `ff56eb0` | 全套 4303 passed, 43 deselected（主線程親跑）／ruff 乾淨／產品 diff 已讀（只新增讀取、無新增寫入）／第二輪三種重現模式皆翻轉（主線程親跑）／主線程親做 12 個變異全被抓到／`loop.py` 本輪零改動 |
 | 11 第三輪審核 | **1 Critical／1 Warning／1 Suggestion**；第二輪 C1 確認已修（reviewer 親跑全套 4303 passed；新做 13 個變異）；新 C1：交易所回格式不對的 2xx 時 `get_positions` 回空清單，被當成已清空；主線程親跑 `p1_malformed_200.py malformed` 重現 → 修正中（Task 11-fix3，裁決 R27：確認路徑改用嚴格解析） | | 報告：`docs/superpowers/research/2026-12-25-agent-expiry-lock-alerts-review-round3.md` |
+| 11-fix3 | 完成 | `10fa085` | 全套 4373 passed, 43 deselected（主線程親跑）／ruff 乾淨／產品 diff 已讀（`hyperliquid.py` 對 main 只增 45 行、0 刪除；`get_positions`／`get_open_orders` 未動）／第三輪三種重現模式（`malformed`／`empty_body`／`ok`）皆不寫標記檔、維持大聲（主線程親跑）／主線程親做 12 個變異：11 個被抓到，1 個存活屬等價變異（「回應不是 dict 時改當成空 dict」——下一道檢查因缺 `assetPositions` 照樣拋錯，行為不變）／`loop.py` 本輪零改動／主網真實回應形狀核對（唯讀公開端點）：兩個 follower 與 leader 皆回「非清空」、未用過的位址回「清空」，欄位假設成立 |
 
 ### 主線程裁決記錄
 
