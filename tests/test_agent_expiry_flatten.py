@@ -791,3 +791,70 @@ def test_u8_p_wiring_expiry_lock_period_sends_only_the_composed_daily_alert(worl
         assert "無人管理" not in r[2]
     assert world.arm_path.exists() and world.arm()["reason"] == "agent_expiry"   # 鎖仍在、沒被刪
     assert len(world.closes) == 1                             # 沒有第二次平倉
+
+
+# ══ plan 2026-12-24 Task 11-fix1（R24）(q)(r)(t)：真實接線下，只有「已平倉完成」的到期鎖才靜音 ══════
+
+def _write_lock(world, *, reason, phase="complete", **extra):
+    """直接寫鎖檔（形狀對齊 `killswitch.trip`）；`phase=None` ＝ 缺這個鍵。tripped_at＝現在
+    （冷靜期內，避免 run_cycle 內的自動恢復把它解開）。"""
+    from datetime import datetime, timezone
+    payload = {"tripped_at": datetime.now(timezone.utc).isoformat(), "current": "0",
+               "peak": "0", "drawdown_pct": "0", "reason": reason, **extra}
+    if phase is not None:
+        payload["phase"] = phase
+    world.arm_path.parent.mkdir(parents=True, exist_ok=True)
+    world.arm_path.write_text(json.dumps(payload))
+
+
+def _five_days_unauthorized(world):
+    """鏈上查不到使用中的代理，連跑 5 天（每輪間隔 24h）。"""
+    world.agents = []
+    for _ in range(5):
+        assert world.run().tripped is True
+        world.now += DAY_S
+    return [r for r in world.notifier.records if r[3] == "agent_unauthorized"]
+
+
+@pytest.mark.parametrize("phase", ["flatten_in_progress", None])
+def test_u8_q_wiring_unfinished_expiry_lock_stays_loud(world, phase):
+    """(q) 平倉途中進程被終止（鎖停在 flatten_in_progress／缺 phase）：loop 的 tripped critical、
+    auto_rearm 的 rearm_blocked warn 照發；agent_unauthorized 是「既有部位無人管理」且第 4、5 天照發。"""
+    world.list_agents(world.active, vu_ms=world.vu_ms(86400))
+    world.start()
+    _write_lock(world, reason="agent_expiry", phase=phase)
+    unauth = _five_days_unauthorized(world)
+    keys = [r[3] for r in world.notifier.records]
+    assert "tripped" in keys and "rearm_blocked:agent_expiry" in keys
+    assert len(unauth) == 5
+    for r in unauth:
+        assert r[0] == "critical" and "既有部位無人管理" in r[2]
+        assert "已自動平倉" not in r[2] and "／3 則" not in r[2]
+
+
+def test_u8_r_wiring_residual_exposure_alerts_daily_but_loop_and_rearm_stay_silent(world):
+    """(r) phase=complete、failures 非空：agent_unauthorized 每天一則（5 天 5 則）、每則含「殘留暴險」、
+    不含「第」「／3 則」；loop 與 auto_rearm 仍靜音。"""
+    world.list_agents(world.active, vu_ms=world.vu_ms(86400))
+    world.start()
+    _write_lock(world, reason="agent_expiry", failures=["ETH"])
+    unauth = _five_days_unauthorized(world)
+    keys = [r[3] for r in world.notifier.records]
+    assert "tripped" not in keys and "rearm_blocked:agent_expiry" not in keys
+    assert len(unauth) == 5
+    for r in unauth:
+        assert "殘留暴險" in r[2] and "已自動平倉" in r[2]
+        assert "第" not in r[2] and "／3 則" not in r[2]
+
+
+@pytest.mark.parametrize("reason", ["leader_revoked", "drawdown"])
+def test_u8_t_wiring_other_lock_does_not_cap_or_rewrite_unauthorized_alert(world, reason):
+    """(t)＝W2：狀態根是別種鎖＋鏈上未授權：告警是「既有部位無人管理」、第 4、5 天照發（不套三則上限）。"""
+    world.list_agents(world.active, vu_ms=world.vu_ms(86400))
+    world.start()
+    _write_lock(world, reason=reason)
+    unauth = _five_days_unauthorized(world)
+    assert len(unauth) == 5
+    for r in unauth:
+        assert r[0] == "critical" and "既有部位無人管理" in r[2]
+        assert "已自動平倉" not in r[2] and "／3 則" not in r[2]

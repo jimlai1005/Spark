@@ -195,7 +195,7 @@ def test_owner_close_reason_mismatch_keeps_ordinary_tripped_message(tmp_path):
 def test_u8_f_agent_expiry_lock_short_circuit_is_silent_and_writes_nothing(tmp_path):
     """(f) agent_expiry 鎖下 run_cycle 回 tripped、交易所零呼叫、沒有 dedup_key=="tripped"
     的通知（整輪零通知）。"""
-    _owner_close_arm(tmp_path, reason="agent_expiry")
+    _owner_close_arm(tmp_path, reason="agent_expiry")        # phase 預設 complete
     fa = FakeAdapter()
     report, notifier, ex = _run(fa, tmp_path=tmp_path)
 
@@ -231,6 +231,77 @@ def test_u8_g_unreadable_lock_still_sends_the_critical(tmp_path):
     arm.write_text("{not json")
     _, notifier, _ = _run(FakeAdapter(), tmp_path=tmp_path)
     assert [r[3] for r in notifier.records if r[0] == "critical"] == ["tripped"]
+
+
+# ── 1d. plan 2026-12-24 Task 11-fix1（R24）：靜音只適用於「確定已平倉完成」的到期鎖 ──
+def _assert_original_tripped_critical(notifier, tmp_path):
+    crits = [r for r in notifier.records if r[0] == "critical"]
+    assert [r[3] for r in crits] == ["tripped"]
+    assert crits[0][2] == (
+        f"kill switch 已 tripped（{tmp_path / 'var/copytrade/killswitch.tripped'}），"
+        f"本輪跳過所有交易動作；re-arm＝人工刪除該檔")
+
+
+@pytest.mark.parametrize("phase", ["flatten_in_progress", "", None])
+def test_u8_q_unfinished_expiry_lock_still_sends_the_tripped_critical(tmp_path, phase):
+    """(q) agent_expiry 鎖但 phase 未完成／缺鍵（平倉途中進程被終止）：原本的 tripped critical 照發。"""
+    _owner_close_arm(tmp_path, reason="agent_expiry", phase="flatten_in_progress")
+    if phase != "flatten_in_progress":
+        import json
+        arm = tmp_path / ARM_FILE_RELPATH
+        payload = json.loads(arm.read_text())
+        if phase is None:
+            payload.pop("phase")
+        else:
+            payload["phase"] = phase
+        arm.write_text(json.dumps(payload))
+    fa = FakeAdapter()
+    report, notifier, ex = _run(fa, tmp_path=tmp_path)
+    assert report.tripped is True and report.halt_engine is False
+    _assert_original_tripped_critical(notifier, tmp_path)
+    assert dict(fa.calls) == {} and ex.records == []
+
+
+def test_u8_r_expiry_lock_with_residual_exposure_is_still_silent_in_loop(tmp_path):
+    """(r) phase=complete、failures 非空：loop 仍靜音（殘留暴險的每日提醒由 agent_unauthorized 負責）。"""
+    _owner_close_arm(tmp_path, reason="agent_expiry", failures=["ETH"])
+    report, notifier, ex = _run(FakeAdapter(), tmp_path=tmp_path)
+    assert report.tripped is True
+    assert notifier.records == [] and ex.records == []
+
+
+@pytest.mark.parametrize("reason,phase", [
+    ("leader_revoked", "complete"), ("cost_breach", "complete"),
+    ("total_drawdown", "complete"), ("drawdown", "complete"), ("", "complete"),
+    ("owner_close", "flatten_in_progress"), ("owner_close", None),
+])
+def test_u8_s_other_locks_still_send_the_tripped_critical(tmp_path, reason, phase):
+    """(s)＝W1／W3：別種鎖（含空字串 reason、未完成的 owner_close）每 15 分鐘的 critical 照發、文字不變。"""
+    _owner_close_arm(tmp_path, reason=reason, phase=phase or "complete")
+    if phase is None:
+        import json
+        arm = tmp_path / ARM_FILE_RELPATH
+        payload = json.loads(arm.read_text())
+        payload.pop("phase")
+        arm.write_text(json.dumps(payload))
+    report, notifier, _ = _run(FakeAdapter(), tmp_path=tmp_path)
+    assert report.tripped is True
+    _assert_original_tripped_critical(notifier, tmp_path)
+
+
+def test_u8_s_non_string_reason_and_corrupt_lock_still_send_the_tripped_critical(tmp_path):
+    """(s) reason 非字串／鎖檔內容壞掉 → 仍發 tripped critical。"""
+    import json
+    _owner_close_arm(tmp_path, reason="x")
+    arm = tmp_path / ARM_FILE_RELPATH
+    payload = json.loads(arm.read_text())
+    payload["reason"] = 123
+    arm.write_text(json.dumps(payload))
+    _, notifier, _ = _run(FakeAdapter(), tmp_path=tmp_path)
+    _assert_original_tripped_critical(notifier, tmp_path)
+    arm.write_text("[1, 2]")                         # JSON 合法但不是 dict
+    _, notifier2, _ = _run(FakeAdapter(), tmp_path=tmp_path)
+    assert [r[3] for r in notifier2.records if r[0] == "critical"] == ["tripped"]
 
 
 # ── 2. breach → flatten_on_breach=True 時呼叫 trip ────────────────────

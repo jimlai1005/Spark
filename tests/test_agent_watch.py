@@ -999,4 +999,61 @@ def test_u8_o_residual_exposure_adds_warning_line(env):
     w = _lock_watch(env, lambda: {**_LOCK, "residual_exposure": True})
     w.tick()
     text = _unauth_texts(env)[0]
-    assert "殘留暴險" in text and "第 1／3 則" in text
+    # R24：殘留暴險＝無人管理的暴險，不帶「第 n／3 則」結尾（它不會在三則後停）
+    assert "殘留暴險" in text and "第" not in text and "／3 則" not in text
+
+
+# ══ plan 2026-12-24 Task 11-fix1（R24）══════════════════════════════════════════════════
+
+def test_u8_r_residual_exposure_alerts_daily_with_no_cap_and_no_nth_of_three(env):
+    """(r) 殘留暴險鎖：到期後第 1–5 天每天一則、每則含「殘留暴險」、不含「第」「／3 則」。"""
+    env.agents = []
+    w = _lock_watch(env, lambda: {**_LOCK, "residual_exposure": True})
+    w.tick()
+    for _ in range(4):
+        _day(env, w)
+    texts = _unauth_texts(env)
+    assert len(texts) == 5
+    for t in texts:
+        assert "殘留暴險" in t and "已自動平倉" in t
+        assert "第" not in t and "／3 則" not in t
+        assert "無人管理" not in t
+    # 24h 內仍不重發（只是不設上限，節奏不變）
+    env.clock.advance(UNAUTHORIZED_REALERT_S - 1)
+    w.tick(force=True)
+    assert len(_unauth_texts(env)) == 5
+
+
+def test_u8_r_residual_exposure_cap_applies_again_when_lock_has_no_residual(env):
+    """無殘留的鎖仍是三則上限（與 residual 分支互不影響）。"""
+    env.agents = []
+    w = _lock_watch(env, lambda: dict(_LOCK))
+    w.tick()
+    for _ in range(4):
+        _day(env, w)
+    assert len(_unauth_texts(env)) == 3
+
+
+def test_u8_u_authorized_with_same_valid_until_also_resets_count(env):
+    """(u)＝S1：同一把授權（valid_until_ms 沒變）短暫判 unauthorized 後回到 authorized，計數歸零；
+    之後真正到期時第一則是「第 1／3 則」。"""
+    vu = NOW_MS + 100 * DAY_MS
+    env.agents = [ap(X, vu)]
+    w = _lock_watch(env, lambda: dict(_LOCK))
+    w.tick()                                          # authorized，記下 valid_until_ms
+    assert w._state.valid_until_ms == vu
+    env.agents = []                                   # 暫時不在鏈上
+    _day(env, w)
+    _day(env, w)
+    assert len(_unauth_texts(env)) == 2
+    assert w._state.unauthorized_alert_count == 2
+    env.agents = [ap(X, vu)]                          # 同一個 valid_until_ms 回來
+    env.clock.advance(CHECK_INTERVAL_S)
+    w.tick(force=True)
+    assert w._state.valid_until_ms == vu              # 確認真的沒變
+    assert w._state.unauthorized_alert_count == 0
+    assert json.loads(env.state_path.read_text())["unauthorized_alert_count"] == 0
+    env.agents = []
+    env.clock.advance(CHECK_INTERVAL_S)
+    w.tick(force=True)
+    assert "第 1／3 則" in _unauth_texts(env)[-1]

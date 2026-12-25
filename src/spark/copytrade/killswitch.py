@@ -263,15 +263,25 @@ def halt_status(root: Path) -> dict | None:
 
 
 def agent_expiry_lock(root: Path) -> dict | None:
-    """目前的鎖是 `agent_expiry`（代理授權到期前自動平倉）→ 回 `halt_status` 的 dict，否則 None。
+    """目前的鎖是「已平倉完成」的 `agent_expiry` 鎖 → 回 `halt_status` 的 dict，否則 None。
 
-    沒鎖、別種鎖、payload 讀不到（`halt_status` 的 `reason` 為 None）一律 None——
-    呼叫端拿 None 就走既有的一般訊息，也就是 fail 到「大聲」那一側（plan U8／R22）。
+    ⭐ 只有 `reason == agent_expiry` **且** 鎖檔 `phase == "complete"` 才算（R24／審核 C1）：
+    `trip` 寫完 preliminary ARM（`phase=flatten_in_progress`、沒有 failures 鍵）後進程被終止，
+    鎖檔會停在那個狀態——部位其實還在，不能當成「已平倉、不需人工處理」而靜音。
+    `phase` 非 complete、缺鍵、鎖檔讀不到／不是 dict、別種鎖、沒鎖一律 None
+    （沿用 `owner_close_terminal` 的 fail-closed 先例）；呼叫端拿 None 就走改動前的大聲路徑。
+    `phase` 另讀一次鎖檔，不動 `halt_status` 的回傳形狀（它進心跳）。
     """
     status = halt_status(root)
-    if status is not None and status.get("reason") == REASON_AGENT_EXPIRY:
-        return status
-    return None
+    if status is None or status.get("reason") != REASON_AGENT_EXPIRY:
+        return None
+    try:
+        payload = json.loads((root / ARM_FILE_RELPATH).read_text())
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("phase") != "complete":
+        return None
+    return status
 
 
 OWNER_CLOSE_ARCHIVE_RELPATH = Path("var/copytrade/owner_close_archive")
@@ -536,7 +546,7 @@ def auto_rearm_if_cooled_down(root: Path, settings: CopySettings, notifier: Noti
     # ⭐ 2026-12-25（plan U8／R22）：`agent_expiry` 的鎖不靠冷靜期解除（唯一解法是錢包主人
     # 重新授權、引擎自動解鎖），且「到期鎖定」的通知已合成 `agent_unauthorized` 一則
     # （每天一次、最多三則）——這裡不再每輪重發叫人去人工處理的 warn。
-    if isinstance(reason, str) and reason == REASON_AGENT_EXPIRY:
+    if agent_expiry_lock(root) is not None:
         return False
     if not rearm_allowed_for(reason):
         return _stay(

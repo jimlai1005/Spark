@@ -1241,10 +1241,21 @@ def test_total_drawdown_manual_rearm_stays_locked_when_peak_cannot_be_cleared(tm
 
 # ══ plan 2026-12-24 Task 11（U8／R22）：到期鎖定期間的訊息不再叫人「人工處理」══════════════
 
+def _expiry_arm(root, *, tripped_at: str, phase: str | None = "complete", **extra):
+    """`agent_expiry` 鎖（R24：靜音只認 `phase == "complete"`）；`phase=None` ＝ 缺這個鍵。"""
+    p = _arm(root, tripped_at=tripped_at, reason="agent_expiry")
+    payload = json.loads(p.read_text())
+    if phase is not None:
+        payload["phase"] = phase
+    payload.update(extra)
+    p.write_text(json.dumps(payload))
+    return p
+
+
 def test_u8_a_agent_expiry_lock_auto_rearm_is_silent_even_after_cooldown(tmp_path):
     """(a) agent_expiry 鎖下 auto_rearm 回 False、notifier 零筆（含冷靜期早已過的時間點）。"""
     at, now = _hours_ago(999)
-    arm = _arm(tmp_path, tripped_at=at, reason="agent_expiry")
+    arm = _expiry_arm(tmp_path, tripped_at=at)
     before = arm.read_bytes()
     n = RecordingNotifier()
     assert auto_rearm_if_cooled_down(tmp_path, _settings(risk_cooldown_hours=Decimal("12")),
@@ -1253,7 +1264,7 @@ def test_u8_a_agent_expiry_lock_auto_rearm_is_silent_even_after_cooldown(tmp_pat
     assert arm.exists() and arm.read_bytes() == before
     # 冷靜期內也一樣安靜
     at2, now2 = _hours_ago(0.1)
-    _arm(tmp_path, tripped_at=at2, reason="agent_expiry")
+    _expiry_arm(tmp_path, tripped_at=at2)
     assert auto_rearm_if_cooled_down(tmp_path, _settings(), n, now_s=now2) is False
     assert n.records == []
 
@@ -1339,7 +1350,7 @@ def test_u8_e_agent_expiry_lock_helper(tmp_path):
     assert agent_expiry_lock(tmp_path) is None
     arm.write_text(json.dumps({"reason": "agent_expiry"}))      # 缺 tripped_at＝讀不出來
     assert agent_expiry_lock(tmp_path) is None
-    arm = _arm(tmp_path, tripped_at=at, reason="agent_expiry")
+    arm = _expiry_arm(tmp_path, tripped_at=at)
     lock = agent_expiry_lock(tmp_path)
     assert lock is not None and lock["reason"] == "agent_expiry"
     assert lock["residual_exposure"] is False
@@ -1348,3 +1359,111 @@ def test_u8_e_agent_expiry_lock_helper(tmp_path):
     arm.write_text(json.dumps(payload))
     lock = agent_expiry_lock(tmp_path)
     assert lock is not None and lock["residual_exposure"] is True
+
+
+# ══ plan 2026-12-24 Task 11-fix1（R24）：靜音只適用於「確定已平倉完成」的到期鎖 ══════════════
+
+_ORIGINAL_BLOCKED_TEXT = ("維持鎖定：觸發原因為 `{reason}`，不屬於可自動恢復的風險事件"
+                          "（leader 撤銷、營運端緊急停機等只能人工處理）")
+
+
+@pytest.mark.parametrize("phase", ["flatten_in_progress", None, "", "Complete", 1])
+def test_u8_q_unfinished_or_phaseless_expiry_lock_is_not_silenced(tmp_path, phase):
+    """(q) `agent_expiry` 鎖但 phase 不是 complete（trip 中途被終止／缺鍵）：
+    `agent_expiry_lock` 回 None；auto_rearm 發改動前那則 warn；鎖不被刪。"""
+    at, now = _hours_ago(999)
+    arm = _expiry_arm(tmp_path, tripped_at=at, phase=phase)
+    assert agent_expiry_lock(tmp_path) is None
+    before = arm.read_bytes()
+    n = RecordingNotifier()
+    assert auto_rearm_if_cooled_down(tmp_path, _settings(risk_cooldown_hours=Decimal("12")),
+                                     n, now_s=now) is False
+    assert n.records == [("warn", "killswitch",
+                          _ORIGINAL_BLOCKED_TEXT.format(reason="agent_expiry"),
+                          "rearm_blocked:agent_expiry")]
+    assert arm.exists() and arm.read_bytes() == before
+
+
+def test_u8_q_trip_interrupted_mid_flatten_leaves_lock_that_is_not_silenced(tmp_path):
+    """(q) 真實造法：`trip` 在平倉時中途被終止（例外往外傳）→ 鎖停在 flatten_in_progress →
+    `agent_expiry_lock` 回 None、auto_rearm 發原 warn。"""
+    def _die(*a, **k):
+        raise KeyboardInterrupt("simulated SIGTERM mid-flatten")
+
+    ex = FakeExecutor(on_close=_die)
+    with pytest.raises(KeyboardInterrupt):
+        trip(ex, {"ETH": _position()}, RecordingNotifier(), tmp_path, _status(),
+             reason="agent_expiry")
+    assert json.loads((tmp_path / ARM_FILE_RELPATH).read_text())["phase"] == "flatten_in_progress"
+    assert agent_expiry_lock(tmp_path) is None
+    n = RecordingNotifier()
+    now = datetime.now(timezone.utc).timestamp() + 999 * 3600
+    assert auto_rearm_if_cooled_down(tmp_path, _settings(), n, now_s=now) is False
+    assert [r[3] for r in n.records] == ["rearm_blocked:agent_expiry"]
+
+
+def test_u8_r_residual_exposure_lock_is_still_silenced_in_auto_rearm(tmp_path):
+    """(r) phase=complete 且 failures 非空：`agent_expiry_lock` 回 dict、residual_exposure=True，
+    auto_rearm 仍靜音（殘留暴險的每日提醒由 agent_unauthorized 負責）。"""
+    at, now = _hours_ago(999)
+    _expiry_arm(tmp_path, tripped_at=at, failures=["ETH"])
+    lock = agent_expiry_lock(tmp_path)
+    assert lock is not None and lock["residual_exposure"] is True
+    n = RecordingNotifier()
+    assert auto_rearm_if_cooled_down(tmp_path, _settings(risk_cooldown_hours=Decimal("12")),
+                                     n, now_s=now) is False
+    assert n.records == []
+
+
+def _set_phase_complete(p) -> None:
+    payload = json.loads(p.read_text())
+    payload["phase"] = "complete"
+    p.write_text(json.dumps(payload))
+
+
+def _write_lock_variant(root, variant: str):
+    """(s) 的鎖檔變體；回 (預期 auto_rearm 在冷靜期內的通知清單)。"""
+    at, _ = _hours_ago(1)                       # 冷靜期（預設 ≥2h、此處 12h）內
+    if variant == "corrupt":
+        p = root / ARM_FILE_RELPATH
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("{not json")
+        return [("warn", "killswitch",
+                 f"維持鎖定：ARM 檔的觸發時間無法解析（{p}），不能證明冷靜期已過——"
+                 f"自動恢復不執行，需人工刪檔", "rearm_unparseable")]
+    if variant == "owner_close_incomplete":
+        p = _arm(root, tripped_at=at, reason="owner_close")
+        payload = json.loads(p.read_text())
+        payload["phase"] = "flatten_in_progress"
+        p.write_text(json.dumps(payload))
+        reason: object = "owner_close"
+    elif variant == "non_str_reason":
+        p = _arm(root, tripped_at=at, reason=123)  # type: ignore[arg-type]
+        _set_phase_complete(p)
+        reason = 123
+    else:
+        # phase=complete：只靠 reason 比對就能被放寬的變異，不能被「缺 phase」意外擋下
+        p = _arm(root, tripped_at=at, reason=variant)
+        _set_phase_complete(p)
+        reason = variant
+        if variant in ("drawdown", "cost_breach", "total_drawdown"):
+            return []                           # 可恢復的原因：冷靜期內安靜等待
+    return [("warn", "killswitch", _ORIGINAL_BLOCKED_TEXT.format(reason=reason or "未標示"),
+             f"rearm_blocked:{reason}")]
+
+
+_S_VARIANTS = ["leader_revoked", "cost_breach", "total_drawdown", "drawdown", "",
+               "owner_close_incomplete", "non_str_reason", "corrupt"]
+
+
+@pytest.mark.parametrize("variant", _S_VARIANTS)
+def test_u8_s_other_locks_are_never_silenced(tmp_path, variant):
+    """(s)＝W1／W3：別種鎖（含空字串 reason、未完成的 owner_close、reason 非字串、壞檔）——
+    `agent_expiry_lock` 回 None；auto_rearm 的通知與改動前逐字相同。"""
+    expected = _write_lock_variant(tmp_path, variant)
+    assert agent_expiry_lock(tmp_path) is None
+    n = RecordingNotifier()
+    _, now = _hours_ago(1)
+    assert auto_rearm_if_cooled_down(tmp_path, _settings(risk_cooldown_hours=Decimal("12")),
+                                     n, now_s=now) is False
+    assert n.records == expected
