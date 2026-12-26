@@ -2,7 +2,7 @@
 
 > **For agentic workers:** 逐 task 由主線程派工（`builder`／`reviewer`），只讀本檔；plan 沒涵蓋的決策先回報主線程，不得自行決定。
 > 狀態（2026-12-24）：**已完成、已合併、已部署**——五輪審核收斂（0 Critical／0 Warning）後使用者同意部署（U7）；main ff 到 `daa9f74` 並 push，13:37–13:45 UTC 整包部署到正式機（記錄：`deploy/RUNBOOK.md` 附錄 B 最末一則）。分支 `feat/agent-expiry-renewal` 已併入 main。進度見檔尾 §9。
-> 追加（2026-12-26）：U8「到期鎖定期間的 Telegram 訊息合成一則、每天一次、最多三則」——Task 11 至 11-fix4，五輪審核收斂（0 Critical／0 Warning），分支 `fix/agent-expiry-lock-alerts`；使用者已同意審核通過後直接部署。
+> 追加（2026-12-26）：U8「到期鎖定期間的 Telegram 訊息合成一則、每天一次、最多三則」——Task 11 至 11-fix4，五輪審核收斂（0 Critical／0 Warning），分支 `fix/agent-expiry-lock-alerts` 已併入 main（`dbacc52`）並 push；2026-12-26 14:30–14:38 UTC 七檔熱修部署到正式機（記錄：`deploy/RUNBOOK.md` 附錄 B 最末一則）。
 > 先前狀態：使用者已確認、同意派工（原話「其他沒問題了，可以派工」；同時追加 U5、U6）。
 
 **Goal:** Hyperliquid 代理授權到期不再無聲斷跟單：新授權一律 180 天、引擎會發現並告警、到期前 15 分鐘自動平倉停跟（不留無人管理的部位）、儀表板「策略狀態」顯示到期日並可一鍵續簽（續簽不中斷跟單、不重啟引擎）。
@@ -972,6 +972,7 @@ RUNBOOK 新增一節「代理授權到期與續簽」：(1) 白話定義——�
 | 11 第四輪審核 | **1 Critical／0 Warning／0 Suggestion**；前三輪 Critical／Warning 逐條確認已修（reviewer 親跑全套 4373 passed；32 個變異 29 個被抓到、2 個等價、1 個只在測試替身存活）；新 C1：`account_is_flat` 先讀部位後讀掛單，殘留掛單在兩次讀取之間成交會被判成清空；主線程親跑 `p1_read_order_race.py race` 重現、`reordered` 對照組成立 → 修正中（Task 11-fix4，裁決 R28：對調讀取順序＋跨三輪連續確認＋確認期間 300 秒安靜期） | | 報告：`docs/superpowers/research/2026-12-26-agent-expiry-lock-alerts-review-round4.md` |
 | 11-fix4 | 完成（R26 通則：`test_04` 的 `account_is_flat` 次數改為 2 並加「尚無標記」斷言） | `f27a877` | 全套 4439 passed, 43 deselected（主線程親跑）／ruff 乾淨／產品 diff 已讀（`hyperliquid.py` 對 main 只增 53 行、0 刪除；`loop.py` 只動 import 與一個判斷式；`agent_watch.py` 本輪零改動）／第四輪重現情境翻轉：不寫標記、過安靜期後 `tripped`／`rearm_blocked` 照發、6 天 6 則且不含「已向交易所確認」；第三輪三種模式仍大聲（主線程親跑 `fix4-work/` 兩支腳本）／主線程親做 18 個變異全被抓到（`mut_task11_fix4.py`）／工作樹乾淨 |
 | 11 第五輪審核 | **0 Critical／0 Warning／2 Suggestion**——收斂。前四輪 Critical／Warning 逐條確認已修（reviewer 親跑全套 4439 passed；32 個變異 29 個被抓到、1 個等價、2 個存活即 S1／S2；另以 3000 組隨機序列檢查「標記只在同一把鎖連續 3 次、相隔 ≥30 秒讀到清空後寫入」無違規）；S1（安靜期 300 秒沒被字面值釘住）、S2（第 2、3 次讀取之間的最小間隔沒測）由主線程各補一條測試，兩個存活變異重跑後皆被抓到；觀察 O1–O6 不改（O4：確認進度不對外、讀到非清空不寫日誌——已寫進 RUNBOOK §5.8m） | `d59b4f8`（測試） | 報告：`docs/superpowers/research/2026-12-26-agent-expiry-lock-alerts-review-round5.md`；最終版全套 4440 passed, 43 deselected、ruff 乾淨（主線程親跑） |
+| 11 部署 | 完成（2026-12-26 14:30–14:38 UTC，`DEPLOYED_VERSION`＝`dbacc52`，七檔熱修 over `daa9f74`） | `dbacc52`（main＝origin/main） | 主線程親跑：部署前三查／正式機七檔 md5 與 `daa9f74` 一致／備份／安裝後 md5 與 import 驗算／倍率偏離 +1.5%、−6.4%（<8%）／逐顆重啟各看四輪（皆 `no_action`、部位與掛單不變、心跳 `agent` 與鏈上一致、journal 無 warning）／`filet_regression_check --http --ssh` 67/67／API、keysvc、前端未重啟。未驗證：主網端到端的標記檔與三則上限（首例預期 `f6b3e7…` 2026-12-27 14:30 UTC）、Telegram 實際送達。完整記錄：RUNBOOK 附錄 B |
 
 ### 主線程裁決記錄
 

@@ -3405,7 +3405,7 @@ failed unit > 0、取樣器 20 分沒新資料。去重：首次即發、持續�
   首日 `flagged_total` 約 30–45（既有池內 ≥6,000 筆者會在各自下一次 scan 時被抓）。
 - 既有池內已回補完成的位址在下一次增量頁寫入時評估 H2（高頻位址週期 1–6 小時），首日內應全部處理完。
 
-### 5.8m ⭐⭐⭐ 代理授權到期與續簽（2026-12-24，plan `docs/superpowers/plans/2026-12-24-agent-expiry-renewal.md`；**跟單中，加倍小心**）——**已於 2026-12-24 13:37–13:45Z 部署 `daa9f74`**（記錄見附錄 B）
+### 5.8m ⭐⭐⭐ 代理授權到期與續簽（2026-12-24，plan `docs/superpowers/plans/2026-12-24-agent-expiry-renewal.md`；**跟單中，加倍小心**）——**已於 2026-12-24 13:37–13:45Z 部署 `daa9f74`；到期鎖定期間的 Telegram 訊息（第 8 節）於 2026-12-26 14:30–14:38Z 部署 `dbacc52`**（記錄見附錄 B）
 
 **為什麼有這一節**：2026-12-21 一位客戶（`0x438B…dce9`）的代理授權到期，引擎照常運轉、心跳 `last_cycle: ok`、
 告警 0，兩天後 leader 開單沒被鏡射，是客戶自己發現。根因是 HL 的代理授權**會到期**，而舊版引擎不看。
@@ -4727,5 +4727,29 @@ follower journal warning 0 則、API／keysvc 無 Traceback；bundle 內含新�
 `f6b3e7…` 啟動時剩 3.04 天，引擎的告警去重檔記為已發到期提醒（`agent_alerts.json` 的 `sent: [7, 14]`；送出成功才會記入，Telegram 端是否收到未另外核對）；之後還會在剩 3 天、1 天各發一則。
 **未驗證**：真實錢包擴充套件（MetaMask／Rabby）在正式站按「重新授權」的全流程、主網上的實際換金鑰續簽（只有測試網）；第一位續簽的客戶就是主網首例，屆時照 §5.8m 第 4 節核對鏈上位址、金鑰檔與心跳。
 已知待觀察：`f6b3e7…` 若未在 2026-12-27 14:30 UTC 前續簽會自動平倉停跟（U5 的預期行為）；`agent_expiry` 鎖期間既有兩則 TG 訊息文字仍寫人工處理（§5.8m 第 8 節，未改）；正式機沒有 `jq`（§5.8m 第 4 節已加註）。
+
+**2026-12-26 部署（commit `dbacc52`，14:30–14:38 UTC，七檔熱修 over `daa9f74`；到期鎖定期間的 Telegram 訊息改為「確認清空後每日一則、最多三則」）：** plan
+`docs/superpowers/plans/2026-12-24-agent-expiry-renewal.md`（U8、Task 11 至 11-fix4、裁決 R22–R28）、營運查表 §5.8m 第 3、4(d)、8 節、五輪審核報告
+`docs/superpowers/research/2026-12-25-agent-expiry-lock-alerts-review-round{1,2,3}.md`、`2026-12-26-agent-expiry-lock-alerts-review-round{4,5}.md`。
+內容：(1) `agent_expiry` 鎖完成後，引擎每輪以唯讀、嚴格檢查格式的 `HyperliquidAdapter.account_is_flat`（先讀掛單、後讀部位）問交易所；**連續 3 輪、每次相隔至少 30 秒**都讀到無永續部位且無掛單，
+才寫標記檔 `var/copytrade/agent_expiry_flat.json`（綁定鎖檔 `tripped_at`）。(2) 標記寫入後：每 15 分鐘的 `tripped`／`rearm_blocked:agent_expiry` 兩則不再發，`agent_unauthorized` 每天一則、最多三則，
+文字改為「到期前已自動平倉並停止跟單（已向交易所確認無永續部位、無掛單）…重新授權後會自動恢復，不需人工處理」。(3) 確認進行中、鎖檔無殘留旗標時，觸發後 300 秒內先不發那兩則。
+(4) 讀不到、格式不對、仍有部位或掛單、標記寫不進去、沒有這種鎖——一律維持改動前的訊息（每 15 分鐘兩則、`agent_unauthorized` 不設上限、文字「既有部位無人管理」）。
+`trip()` 的動作順序、`get_positions`／`get_open_orders`、下單與倍率路徑零改動；沒有新增任何交易所寫入。
+驗證（部署前）：離線全套 4440 passed, 43 deselected、ruff 0 錯；五輪 `reviewer` 審核後 0 Critical／0 Warning（每一輪的 Critical 都由主線程親自重現、修後重跑翻轉；最終版主線程 18 個變異全被抓到）；
+`account_is_flat` 對主網真實回應形狀核對（唯讀公開端點）：兩個 follower 與 leader 回「非清空」、未用過的位址回「清空」。
+程序 §5.8i 多檔版：前提——`DEPLOYED_VERSION` 為 `daa9f74`、正式機七個檔 md5 與 `daa9f74` 逐位元一致、無維護旗標、無 `/tmp/spark-sync`、`systemctl --failed` 空、本機另兩個 session 屬 vault 專案且閒置、
+兩個 follower 的授權剩餘皆遠大於 15 分鐘（`f438b3…` 2027-06-21、`f6b3e7…` 剩 24.3 小時）。main 先 ff 到 `dbacc52` 並 push → `git archive dbacc52` 打包七個檔上傳 → md5 核對 →
+原七檔備份到 `/home/ubuntu/deploy-bak/pre-dbacc52-20261225/`（root 700，含原 `DEPLOYED_VERSION`）→ `install -o root -g root -m 644` → md5 與 import 驗算 → 逐顆 `systemctl restart`。
+有倉位下的倍率偏離評估：`f438b3…` +1.5%、`f6b3e7…` −6.4%（皆 <8%，重啟第一輪不調倉）。
+重啟：`f438b3…` 14:30:22Z、`f6b3e7…` 14:34:25Z；各看四輪心跳皆 `no_action`、`killswitch_tripped=false`、`agent.status=authorized` 且位址與鏈上一致；重啟前後兩顆的部位（BTC −0.07515／−0.00327）與掛單各 1 張不變；
+journal 無 warning 以上輸出；`filet_regression_check --http --ssh` **67/67 PASS**。`filet-api`／`filet-keysvc`／`filet-dashboard` **未重啟**（本次改動只影響引擎；API 進程記憶體裡仍是 `daa9f74` 的同名模組，
+下次重啟才載入新版——新版對 API 用到的函式只有新增、沒有改動）。`deploy/RUNBOOK.md`、tests、docs 未推上正式機。
+事故備註：2026-12-25 18:10Z 第一次執行時，備份完成後的核對指令 `cd` 進不了 root 700 的備份目錄而中止（`set -e`），**新檔當時沒有安裝**、正式機維持 `daa9f74`；隔約 20 小時、重新確認正式機與倉位皆未變後才續做。
+回滾＝把備份目錄的七個檔 `sudo install -o root -g root -m 644` 回原路徑、還原 `DEPLOYED_VERSION`，再逐顆重啟 follower（⚠️ 有倉位先評估倍率偏離）；若已有 `agent_expiry_flat.json`，舊版不讀它、留著無害。
+**未驗證**：標記檔／三則上限流程在主網的端到端實況（只有測試替身＋回應形狀核對）——首例預期是 `f6b3e7…`：若未在 **2026-12-27 14:30 UTC** 前續簽，引擎會自動平倉停跟，
+約兩分鐘後應出現標記檔與一行 warning「到期鎖清空標記已寫入…」，14:45 UTC 起 `agent_unauthorized` 每天一則共三則（核對方式見 §5.8m 第 8 節）。Telegram 實際送達未驗證。
+已知限制（plan §7）：客戶自己在同一錢包留有現貨掛單時永遠判為未清空（維持每 15 分鐘提醒）；交易所查詢節點連續落後超過約兩分鐘時三次讀取仍可能全部過期（推測，未觀測）；
+交易路徑上 `get_positions` 的寬鬆解析（2xx 但非帳戶資料時回空清單）是既有問題，本次未處理、需另案。
 回滾＝本機 `git worktree add <暫存> 2f77e8e` 後照 §3.2 兩段 rsync（或解 `/home/ubuntu/deploy-bak/pre-daa9f74-20261224.tgz` 回 `/opt/filet/spark`）→ 重啟 keysvc、api、逐顆 follower → `web_build_swap.sh --rollback`（`.next-prev` 還在時）。
 ⚠️ 回滾前先確認**沒有客戶已經用儀表板續簽**（`/etc/filet/keys/<id>/` 有 `agent.next.key` 或 `agent.key.retired-*`＝已換過金鑰）：舊版引擎只讀 `agent.key`、不監看授權，換過金鑰的帳號回滾後要逐一核對 `agent.key` 位址在鏈上；有倉位時同樣先評估倍率重算。
